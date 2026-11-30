@@ -105,7 +105,7 @@ jobs:
               session, api_id, api_hash = connection_settings()
               records = {r['id']: r for r in audit['records']}
               destinations = sorted({e['destination'] for t in selected.values() for e in t['evidence']})
-              async with TelegramClient(StringSession(session), api_id, api_hash, request_retries=0, connection_retries=0, flood_sleep_threshold=0) as client:
+              async with TelegramClient(StringSession(session), api_id, api_hash, request_retries=4, connection_retries=0, flood_sleep_threshold=90) as client:
                   forum = await client.get_entity('void_vibe_promo')
                   if forum.id != audit['chat_id'] or not forum.forum:
                       raise RuntimeError('Forum identity mismatch')
@@ -126,7 +126,7 @@ jobs:
                               actual[row['id']] = row
                       if actual != {i: records[i] for i in ids}:
                           raise RuntimeError('Destination copy differs')
-                      await asyncio.sleep(2)
+                      await asyncio.sleep(4)
               print(f'LIVE_TOPICS_VERIFIED={len(expected)} ROOTS={len(roots)} REVIEW={len(retained)} COPIES={len(destinations)}')
 
           try:
