@@ -109,5 +109,11 @@ class MassRunnerBoundaryTests(unittest.TestCase):
             self.assertIn("vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'apply'))",guard)
             self.assertIn("vars.ROUTER_PAUSED != 'true'",guard)
 
+    def test_paused_import_reconciliation_requires_manual_exact_hold_digest(self):
+        for name in ('admission','bounded_copy'):
+            guard=self.doc['jobs'][name]['if']
+            self.assertIn("vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && inputs.mode == 'reconcile_holds' && inputs.hold_digest != ''",guard)
+        self.assertNotIn('reconcile_holds',self.doc['jobs']['continue_copy']['if'])
+
 if __name__ == '__main__':
     unittest.main()
