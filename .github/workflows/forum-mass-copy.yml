@@ -45,7 +45,7 @@ jobs:
       - run: python -m unittest discover -s tests -q
   admission:
     # Evaluate the finite priority lease BEFORE joining the shared transfer lock.
-    if: github.repository == 'volkovitskiyartem-lab/void-vibe-actions' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.PUBLIC_RUNNER_ENABLED == 'true' && vars.ROUTER_PAUSED != 'true' && ((github.event_name == 'workflow_dispatch' && inputs.mode == 'trial' && vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'false') || (inputs.mode != 'trial' && vars.MUSIC_TRANSFER_PAUSED != 'true' && (inputs.mode == 'preview' || inputs.mode == 'reconcile_holds' || vars.FORUM_MASS_ENABLED == 'true')) || (vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'apply'))))
+    if: github.repository == 'volkovitskiyartem-lab/void-vibe-actions' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.PUBLIC_RUNNER_ENABLED == 'true' && vars.ROUTER_PAUSED != 'true' && ((github.event_name == 'workflow_dispatch' && inputs.mode == 'trial' && vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'false') || (inputs.mode != 'trial' && vars.MUSIC_TRANSFER_PAUSED != 'true' && (inputs.mode == 'preview' || inputs.mode == 'reconcile_holds' || vars.FORUM_MASS_ENABLED == 'true')) || (vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'apply' || inputs.mode == 'reconcile_holds')))))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -72,7 +72,7 @@ jobs:
     concurrency:
       group: music-router
       cancel-in-progress: false
-    if: needs.admission.outputs.due == 'true' && github.repository == 'volkovitskiyartem-lab/void-vibe-actions' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.PUBLIC_RUNNER_ENABLED == 'true' && vars.ROUTER_PAUSED != 'true' && ((github.event_name == 'workflow_dispatch' && inputs.mode == 'trial' && vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'false') || (inputs.mode != 'trial' && vars.MUSIC_TRANSFER_PAUSED != 'true' && (inputs.mode == 'preview' || inputs.mode == 'reconcile_holds' || vars.FORUM_MASS_ENABLED == 'true')) || (vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'apply'))))
+    if: needs.admission.outputs.due == 'true' && github.repository == 'volkovitskiyartem-lab/void-vibe-actions' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.PUBLIC_RUNNER_ENABLED == 'true' && vars.ROUTER_PAUSED != 'true' && ((github.event_name == 'workflow_dispatch' && inputs.mode == 'trial' && vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'false') || (inputs.mode != 'trial' && vars.MUSIC_TRANSFER_PAUSED != 'true' && (inputs.mode == 'preview' || inputs.mode == 'reconcile_holds' || vars.FORUM_MASS_ENABLED == 'true')) || (vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'apply' || inputs.mode == 'reconcile_holds')))))
     runs-on: ubuntu-latest
     timeout-minutes: 90
     outputs:
