@@ -1,0 +1,169 @@
+name: VOID VIBE approved legacy topic cleanup
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: Approved legacy cleanup phase
+        type: choice
+        required: true
+        default: preflight
+        options: [preflight, cleanup, verify]
+permissions:
+  contents: read
+jobs:
+  legacy:
+    if: github.repository == 'volkovitskiyartem-lab/void-vibe-actions' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && vars.PUBLIC_RUNNER_ENABLED == 'true' && vars.ROUTER_PAUSED != 'true' && vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 26
+    concurrency:
+      group: music-router
+      cancel-in-progress: false
+    env:
+      FORUM_MASS_ENABLED: ${{ vars.FORUM_MASS_ENABLED }}
+      MUSIC_TRANSFER_PAUSED: ${{ vars.MUSIC_TRANSFER_PAUSED }}
+      LEGACY_CLEANUP_SERIALIZED: 'true'
+      LEGACY_PHASE: ${{ inputs.phase }}
+      APPROVED_DIGEST: 57c3fc06ebb7746f57e4904bd11dda89d7a5bc452b38e31b5bde2ca2b35f278e
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: volkovitskiyartem-lab/void-vibe-router
+          ref: 319d4906f3e89ff042f7891ce70a7a2a34af5e69
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+          path: app
+      - uses: actions/checkout@v4
+        with:
+          repository: volkovitskiyartem-lab/void-vibe-router
+          ref: router-state
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+          path: progress
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r app/requirements.txt
+      - name: Verify private audit evidence
+        working-directory: app
+        run: |
+          set -euo pipefail
+          test "$(git -C ../progress hash-object data/forum-legacy-audit-report.json)" = 754d0a1bac7514381e040ea660c1462219eac1de
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from forum_legacy_cleanup import GRANT, scope, validate_thread
+          from forum_topic_policy import load_policy
+
+          data = Path('../progress/data')
+          report = json.loads((data / 'forum-legacy-audit-report.json').read_text())
+          checkpoint = json.loads((data / 'forum-legacy-audit-checkpoint.json').read_text())
+          grant = json.loads(GRANT.read_text())
+          if report['digest'] != os.environ['APPROVED_DIGEST']:
+              raise SystemExit('Wrong report')
+          selected, records = scope(report, checkpoint, load_policy(), grant)
+          for topic in selected.values():
+              source = {e['source']: records[e['source']] for e in topic['evidence']}
+              dest = {e['destination']: records[e['destination']] for e in topic['evidence']}
+              validate_thread(topic, source, dest, records)
+          print(f'PRIVATE_EVIDENCE_VERIFIED={len(selected)}')
+          PY
+      - name: Check exact live topic set and destination copies
+        if: inputs.phase != 'cleanup'
+        working-directory: app
+        env:
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import asyncio, json, os
+          from pathlib import Path
+          from telethon import TelegramClient, types
+          from telethon.errors import FloodWaitError
+          from telethon.sessions import StringSession
+          from auto_topics import list_forum_topics
+          from forum_legacy_cleanup import compact_record, routing_view
+          from forum_topic_policy import load_policy
+          from telegram_safe_migration import connection_settings
+
+          async def verify():
+              data = Path('../progress/data')
+              report = json.loads((data / 'forum-legacy-audit-report.json').read_text())
+              audit = json.loads((data / 'forum-legacy-audit-checkpoint.json').read_text())
+              policy = load_policy()
+              roots = set(policy['root_topic_ids'].values())
+              retained = {t['topic_id'] for t in report['topics'] if t['classification'] == 'retain_review'}
+              selected = {t['topic_id']: t for t in report['topics'] if t['classification'] == 'exact_copy_candidate'}
+              expected = roots | retained
+              if os.environ['LEGACY_PHASE'] == 'preflight':
+                  expected |= selected.keys()
+              else:
+                  journal = json.loads((data / 'forum-legacy-cleanup-journal.json').read_text())
+                  if journal['report_digest'] != report['digest'] or {int(i) for i, r in journal['rows'].items() if r['status'] == 'deleted'} != set(selected):
+                      raise RuntimeError('Incomplete private deletion receipts')
+              session, api_id, api_hash = connection_settings()
+              records = {r['id']: r for r in audit['records']}
+              destinations = sorted({e['destination'] for t in selected.values() for e in t['evidence']})
+              async with TelegramClient(StringSession(session), api_id, api_hash, request_retries=0, connection_retries=0, flood_sleep_threshold=0) as client:
+                  forum = await client.get_entity('void_vibe_promo')
+                  if forum.id != audit['chat_id'] or not forum.forum:
+                      raise RuntimeError('Forum identity mismatch')
+                  topics = [t for t in await list_forum_topics(client, forum) if isinstance(t, types.ForumTopic)]
+                  if {t.id for t in topics} != expected:
+                      raise RuntimeError('Live topic set differs')
+                  if os.environ['LEGACY_PHASE'] == 'preflight':
+                      if any(t.id in selected and (t.title, t.top_message) != (selected[t.id]['title'], selected[t.id]['top_message']) for t in topics):
+                          raise RuntimeError('Candidate title or top message changed')
+                      if routing_view(topics, policy) != routing_view([t for t in topics if t.id not in selected], policy):
+                          raise RuntimeError('Genre routing differs')
+                  for start in range(0, len(destinations), 100):
+                      ids = destinations[start:start + 100]
+                      actual = {}
+                      for message in await client.get_messages(forum, ids=ids):
+                          row = compact_record(message)
+                          if row is not None:
+                              actual[row['id']] = row
+                      if actual != {i: records[i] for i in ids}:
+                          raise RuntimeError('Destination copy differs')
+                      await asyncio.sleep(2)
+              print(f'LIVE_TOPICS_VERIFIED={len(expected)} ROOTS={len(roots)} REVIEW={len(retained)} COPIES={len(destinations)}')
+
+          try:
+              asyncio.run(verify())
+          except FloodWaitError as error:
+              raise SystemExit(f'FLOOD_WAIT_SECONDS={max(0, error.seconds) + 5}') from None
+          except Exception as error:
+              raise SystemExit(f'LIVE_VERIFICATION_BLOCKED={type(error).__name__}') from None
+          PY
+      - name: Run approved exact cleanup and persist its private journal
+        if: inputs.phase == 'cleanup'
+        working-directory: app
+        env:
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          persist="$RUNNER_TEMP/void-vibe-cleanup-persist.sh"
+          cat > "$persist" <<'SH'
+          set -euo pipefail
+          file=data/forum-legacy-cleanup-journal.json
+          if test -f "$file"; then
+            git -c core.hooksPath=/dev/null add -f -- "$file"
+            if ! git diff --cached --quiet; then
+              git -c user.name=void-vibe-cleanup -c user.email=void-vibe-cleanup@users.noreply.github.com -c core.hooksPath=/dev/null commit -qm 'Save approved legacy cleanup journal' -- "$file"
+            fi
+            git push --quiet origin HEAD:router-state
+          fi
+          SH
+          gh auth setup-git
+          status=0
+          python -u forum_legacy_cleanup.py \
+            --report ../progress/data/forum-legacy-audit-report.json \
+            --checkpoint ../progress/data/forum-legacy-audit-checkpoint.json \
+            --journal ../progress/data/forum-legacy-cleanup-journal.json \
+            --approved "$APPROVED_DIGEST" --persist "$persist" || status=$?
+          (cd ../progress && bash "$persist")
+          exit "$status"
