@@ -1,0 +1,62 @@
+name: VOID VIBE approved retained media copy
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  copy:
+    if: github.repository == 'volkovitskiyartem-lab/void-vibe-actions' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && vars.PUBLIC_RUNNER_ENABLED == 'true' && vars.ROUTER_PAUSED != 'true' && vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 27
+    concurrency:
+      group: music-router
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: volkovitskiyartem-lab/void-vibe-router
+          ref: 69a2ed82c66c7bb12cc2961d92c54a0a53781151
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+          path: app
+      - uses: actions/checkout@v4
+        with:
+          repository: volkovitskiyartem-lab/void-vibe-router
+          ref: router-state
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+          path: progress
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r app/requirements.txt
+      - name: Validate complete private scope offline
+        working-directory: app
+        run: |
+          set -euo pipefail
+          test "$(git -C ../progress hash-object data/forum-retained-audit-report.json)" = 42a620e80aef49134e050cc3df174f2ff99a1488
+          test "$(git -C ../progress hash-object data/forum-retained-audit-checkpoint.json)" = da41479f39261ad23d53c12524ee5aa6fa75eac2
+          python -u forum_retained_copy.py --state "$GITHUB_WORKSPACE/progress" --preview
+      - name: Copy and verify the next approved media
+        working-directory: app
+        env:
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          FORUM_MASS_ENABLED: ${{ vars.FORUM_MASS_ENABLED }}
+          MUSIC_TRANSFER_PAUSED: ${{ vars.MUSIC_TRANSFER_PAUSED }}
+          ROUTER_PAUSED: ${{ vars.ROUTER_PAUSED }}
+        run: |
+          set -euo pipefail
+          persist="$RUNNER_TEMP/void-vibe-retained-copy-persist.sh"
+          cat > "$persist" <<'SH'
+          set -euo pipefail
+          file=data/forum-retained-copy-journal.json
+          git add -f -- "$file"
+          if ! git diff --cached --quiet -- "$file"; then
+            git -c user.name=void-vibe-retained-copy -c user.email=void-vibe-retained-copy@users.noreply.github.com commit -qm 'Save verified retained media copy journal' -- "$file"
+          fi
+          git push --quiet origin HEAD:router-state
+          SH
+          gh auth setup-git
+          python -u forum_retained_copy.py --state "$GITHUB_WORKSPACE/progress" --persist "$persist"
