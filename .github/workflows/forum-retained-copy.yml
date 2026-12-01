@@ -14,7 +14,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: volkovitskiyartem-lab/void-vibe-router
-          ref: da9b89d5b353a54b7f3ef24227b4b97d17d57b33
+          ref: d72c5b88e304ef72ecfdbc36768b5fa76e1dd1b3
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
           persist-credentials: false
           path: app
@@ -51,10 +51,13 @@ jobs:
           persist="$RUNNER_TEMP/void-vibe-retained-copy-persist.sh"
           cat > "$persist" <<'SH'
           set -euo pipefail
-          file=data/forum-retained-copy-journal.json
-          git add -f -- "$file"
-          if ! git diff --cached --quiet -- "$file"; then
-            git -c user.name=void-vibe-retained-copy -c user.email=void-vibe-retained-copy@users.noreply.github.com commit -qm 'Save verified retained media copy journal' -- "$file"
+          files=(data/forum-retained-copy-journal.json)
+          if test -f data/forum-retained-topic-preflight.json; then
+            files+=(data/forum-retained-topic-preflight.json)
+          fi
+          git add -f -- "${files[@]}"
+          if ! git diff --cached --quiet -- "${files[@]}"; then
+            git -c user.name=void-vibe-retained-copy -c user.email=void-vibe-retained-copy@users.noreply.github.com commit -qm 'Save verified retained media copy journal and topic check' -- "${files[@]}"
           fi
           git push --quiet origin HEAD:router-state
           SH
