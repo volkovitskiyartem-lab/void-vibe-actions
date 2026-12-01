@@ -1,6 +1,11 @@
 name: VOID VIBE legacy topics read-only audit
 on:
   workflow_dispatch:
+    inputs:
+      refresh_retained:
+        description: Use separate state for the post-cleanup forum audit
+        type: boolean
+        default: false
   pull_request:
     paths:
       - '.github/workflows/forum-legacy-audit.yml'
@@ -27,6 +32,8 @@ jobs:
     concurrency:
       group: music-router
       cancel-in-progress: false
+    env:
+      AUDIT_PREFIX: ${{ inputs.refresh_retained && 'forum-retained-audit' || 'forum-legacy-audit' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -58,7 +65,11 @@ jobs:
           ROUTER_PAUSED: ${{ vars.ROUTER_PAUSED }}
         run: |
           set -euo pipefail
-          python -u forum_legacy_audit.py --mass ../progress/data/forum-mass-receipts.json --pilot ../progress/data/forum-pilot-receipts.json --report ../progress/data/forum-legacy-audit-report.json --checkpoint ../progress/data/forum-legacy-audit-checkpoint.json
+          python -u forum_legacy_audit.py \
+            --mass ../progress/data/forum-mass-receipts.json \
+            --pilot ../progress/data/forum-pilot-receipts.json \
+            --report "../progress/data/${AUDIT_PREFIX}-report.json" \
+            --checkpoint "../progress/data/${AUDIT_PREFIX}-checkpoint.json"
       - name: Save only private legacy inventory
         if: always() && steps.scan.outcome != '' && steps.scan.outcome != 'skipped'
         working-directory: progress
@@ -69,7 +80,7 @@ jobs:
           gh auth setup-git
           git config user.name 'void-vibe-legacy-audit'
           git config user.email 'void-vibe-legacy-audit@users.noreply.github.com'
-          for f in data/forum-legacy-audit-checkpoint.json data/forum-legacy-audit-report.json; do
+          for f in "data/${AUDIT_PREFIX}-checkpoint.json" "data/${AUDIT_PREFIX}-report.json"; do
             if test -f "$f"; then git add -f "$f"; fi
           done
           if ! git diff --cached --quiet; then
