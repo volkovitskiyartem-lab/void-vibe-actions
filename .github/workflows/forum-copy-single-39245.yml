@@ -1,0 +1,159 @@
+name: VOID VIBE copy one approved audio
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  copy:
+    if: github.repository == 'volkovitskiyartem-lab/void-vibe-actions' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && vars.PUBLIC_RUNNER_ENABLED == 'true' && vars.ROUTER_PAUSED != 'true' && vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: music-router
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: volkovitskiyartem-lab/void-vibe-router
+          ref: 1a7841d2a71b28c40053c7c8842d1566aa10af44
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+          path: app
+      - uses: actions/checkout@v4
+        with:
+          repository: volkovitskiyartem-lab/void-vibe-router
+          ref: router-state
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+          path: progress
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r app/requirements.txt
+      - name: Copy and verify one approved audio
+        working-directory: app
+        env:
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(git -C ../progress hash-object data/forum-retained-audit-report.json)" = 42a620e80aef49134e050cc3df174f2ff99a1488
+          test "$(git -C ../progress hash-object data/forum-retained-audit-checkpoint.json)" = da41479f39261ad23d53c12524ee5aa6fa75eac2
+          test ! -e ../progress/data/IN_PROGRESS
+          gh auth setup-git
+          python -u - <<'PY'
+          import asyncio
+          import json
+          import subprocess
+          from pathlib import Path
+
+          from telethon import TelegramClient, functions, types
+          from telethon.errors import FloodWaitError
+          from telethon.sessions import StringSession
+
+          from forum_legacy_audit import payload, save_checkpoint
+          from forum_legacy_cleanup import compact_record
+          from forum_topic_policy import load_policy
+          from telegram_safe_migration import TelegramTransport, connection_settings, fingerprint, message_record
+
+          SOURCE, SOURCE_TOPIC, TARGET_TOPIC = 39245, 37442, 9642
+          ROOT = Path('../progress')
+          DATA = ROOT / 'data'
+          JOURNAL = DATA / 'forum-single-copy-39245.json'
+          APPROVAL = 'void-vibe:approved-single-copy:39245:9642'
+
+          def save(status, destination=None):
+              save_checkpoint(JOURNAL, dict(approval=APPROVAL, status=status, destination=destination))
+              rel = str(JOURNAL.relative_to(ROOT))
+              def git(*args):
+                  subprocess.run(['git', *args], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+              git('add', '-f', '--', rel)
+              if subprocess.run(['git', 'diff', '--cached', '--quiet', '--', rel], cwd=ROOT).returncode == 1:
+                  git('-c', 'user.name=void-vibe-single-copy', '-c',
+                      'user.email=void-vibe-single-copy@users.noreply.github.com',
+                      'commit', '-qm', 'Save approved single audio receipt', '--', rel)
+              git('push', '--quiet', 'origin', 'HEAD:router-state')
+
+          async def run():
+              report = json.loads((DATA / 'forum-retained-audit-report.json').read_text())
+              checkpoint = json.loads((DATA / 'forum-retained-audit-checkpoint.json').read_text())
+              policy = load_policy()
+              record = next(r for r in checkpoint['records'] if r['id'] == SOURCE)
+              row = next(t for t in report['topics'] if t['topic_id'] == SOURCE_TOPIC)
+              if (policy['migration_prohibited'] is not True or not checkpoint['complete']
+                  or checkpoint['policy_digest'] != fingerprint(policy)
+                  or policy['root_topic_ids']['AFRO'] != TARGET_TOPIC
+                  or policy['source_topic_to_destination'][str(SOURCE_TOPIC)] != TARGET_TOPIC
+                  or row['title'] != '#melodicafrohouse' or row['target'] != TARGET_TOPIC
+                  or row['unresolved_ids'] != [SOURCE] or not row['stable']
+                  or (record['topic'], record['kind'], record['reply'], record['grouped_id'])
+                     != (SOURCE_TOPIC, 'audio', SOURCE_TOPIC, None)):
+                  raise RuntimeError('Approved scope mismatch')
+              journal = json.loads(JOURNAL.read_text()) if JOURNAL.exists() else None
+              if journal and journal['approval'] != APPROVAL:
+                  raise RuntimeError('Wrong journal')
+              session, api_id, api_hash = connection_settings()
+              client = TelegramClient(StringSession(session), api_id, api_hash, request_retries=0,
+                                      connection_retries=0, flood_sleep_threshold=0)
+              try:
+                  await client.connect()
+                  if not await client.is_user_authorized():
+                      raise RuntimeError('Unauthorized session')
+                  forum = await client.get_entity('void_vibe_promo')
+                  if forum.id != checkpoint['chat_id']:
+                      raise RuntimeError('Forum identity mismatch')
+                  transport = TelegramTransport(client, forum)
+                  peer = await client.get_input_entity(forum)
+                  result = await client(functions.messages.GetForumTopicsByIDRequest(
+                      peer=peer, topics=[SOURCE_TOPIC, TARGET_TOPIC]))
+                  topics = {t.id: t.title for t in result.topics if isinstance(t, types.ForumTopic)}
+                  if topics != {SOURCE_TOPIC: '#melodicafrohouse', TARGET_TOPIC: 'AFRO'}:
+                      raise RuntimeError('Live topic mismatch')
+                  original = await client.get_messages(forum, ids=SOURCE)
+                  if compact_record(original) != record:
+                      raise RuntimeError('Source changed')
+
+                  # Check only newer messages. The pinned complete audit covered the
+                  # existing AFRO history and found no exact match for this source.
+                  last_audited = int(checkpoint['before'][str(TARGET_TOPIC)]['top_message'])
+                  if int(last_audited) <= 0:
+                      raise RuntimeError('Missing audited boundary')
+                  matches = []
+                  async for message in client.iter_messages(
+                      forum, reply_to=TARGET_TOPIC, min_id=last_audited, wait_time=4):
+                      candidate = message_record(message)
+                      if candidate and candidate['topic'] == TARGET_TOPIC and payload(candidate) == record['payload_hash']:
+                          matches.append(candidate['id'])
+                  if len(matches) > 1:
+                      raise RuntimeError('Multiple target matches')
+                  if matches:
+                      if journal and journal['destination'] not in (None, matches[0]):
+                          raise RuntimeError('Copy receipt mismatch')
+                      save('verified', matches[0])
+                      print('SINGLE_COPY_VERIFIED=present')
+                      return
+                  if journal:
+                      raise RuntimeError('Existing reservation requires reconciliation')
+                  save('intent')
+                  destination = await transport.copy(SOURCE, TARGET_TOPIC, None, APPROVAL,
+                                                     lambda mid: save('sent', mid))
+                  copied = await transport.get(destination)
+                  if not copied or copied['topic'] != TARGET_TOPIC or payload(copied) != record['payload_hash']:
+                      raise RuntimeError('Destination copy mismatch')
+                  save('verified', destination)
+                  print('SINGLE_COPY_VERIFIED=copied')
+              finally:
+                  await client.disconnect()
+
+          try:
+              asyncio.run(run())
+          except FloodWaitError as error:
+              raise SystemExit(f'SINGLE_COPY_FLOOD_WAIT_SECONDS={max(0, error.seconds) + 5}') from None
+          except (RuntimeError, KeyError, StopIteration, subprocess.CalledProcessError) as error:
+              if type(error) is RuntimeError and str(error) in {'Live topic mismatch', 'Source changed', 'Approved scope mismatch', 'Existing reservation requires reconciliation', 'Destination copy mismatch'}:
+                  raise SystemExit(str(error)) from None
+              raise SystemExit(f'SINGLE_COPY_BLOCKED={type(error).__name__}') from None
+          except Exception as error:
+              raise SystemExit(f'SINGLE_COPY_BLOCKED={type(error).__name__}') from None
+          PY
