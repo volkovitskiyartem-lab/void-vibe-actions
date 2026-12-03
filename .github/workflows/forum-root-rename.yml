@@ -40,7 +40,8 @@ jobs:
       group: music-router
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout reviewed private rename engine
+        uses: actions/checkout@v4
         with:
           repository: volkovitskiyartem-lab/void-vibe-router
           ref: bd7ea5947b60fba7725a445966175f74183ff57a
