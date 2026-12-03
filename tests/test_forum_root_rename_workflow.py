@@ -18,8 +18,8 @@ class RenameWorkflowSafetyTests(unittest.TestCase):
         self.assertNotIn("schedule", triggers)
         self.assertNotIn("push", triggers)
         self.assertEqual(self.workflow["permissions"], {"contents": "read"})
-        self.assertEqual(self.workflow["concurrency"]["group"], "music-router")
-        self.assertEqual(self.workflow["concurrency"]["cancel-in-progress"], "false")
+        self.assertEqual(self.workflow["jobs"]["rename"]["concurrency"]["group"], "music-router")
+        self.assertEqual(self.workflow["jobs"]["rename"]["concurrency"]["cancel-in-progress"], "false")
         self.assertIn("tests/test_forum_root_rename_workflow.py", triggers["pull_request"]["paths"])
 
     def test_runtime_requires_all_transfer_stops(self):
