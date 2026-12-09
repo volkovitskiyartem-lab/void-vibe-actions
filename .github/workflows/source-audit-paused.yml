@@ -1,0 +1,85 @@
+name: VOID VIBE paused transfer source audit (read-only)
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/source-audit-paused.yml'
+      - 'tests/source_audit_paused_workflow_test.rb'
+permissions:
+  contents: read
+jobs:
+  offline_review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate paused read-only audit contract
+        run: ruby tests/source_audit_paused_workflow_test.rb
+
+  audit:
+    if: github.repository == 'volkovitskiyartem-lab/void-vibe-actions' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && vars.PUBLIC_RUNNER_ENABLED == 'true' && vars.ROUTER_PAUSED != 'true' && vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: music-router
+      cancel-in-progress: false
+    env:
+      ROUTER_STATE_DIR: ${{ github.workspace }}/progress/data
+      ROUTER_AUDIT_OUTPUT: ${{ github.workspace }}/source_incremental_coverage.json
+    steps:
+      - name: Checkout reviewed private bounded reader
+        uses: actions/checkout@v4
+        with:
+          repository: volkovitskiyartem-lab/void-vibe-router
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: bd7ea5947b60fba7725a445966175f74183ff57a
+          persist-credentials: false
+          path: app
+      - name: Open router state read-only and private report branch
+        working-directory: app
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          git config user.name 'music-router'
+          git config user.email 'music-router@users.noreply.github.com'
+          git fetch --depth=1 origin refs/heads/router-state:refs/remotes/origin/router-state refs/heads/coverage-reports:refs/remotes/origin/coverage-reports
+          git worktree add ../progress --detach origin/router-state
+          git worktree add ../audit -B coverage-reports origin/coverage-reports
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install existing pinned private reader dependencies
+        working-directory: app
+        run: python -m pip install -r requirements.txt
+      - name: Test private bounded audit before Telegram access
+        working-directory: app
+        run: python -m unittest -v test_source_incremental_audit
+      - name: Read three live source boundaries without advancing cursors
+        id: source_audit
+        working-directory: app
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+        run: python source_incremental_audit.py
+      - name: Preserve aggregate report privately
+        if: always() && steps.source_audit.outcome != '' && steps.source_audit.outcome != 'skipped'
+        working-directory: audit
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -s "$ROUTER_AUDIT_OUTPUT"
+          mkdir -p reports
+          cp "$ROUTER_AUDIT_OUTPUT" reports/source_incremental_coverage.json
+          git add reports/source_incremental_coverage.json
+          if ! git diff --cached --quiet; then
+            git commit -m 'Save paused read-only three-source coverage evidence'
+            git push origin HEAD:coverage-reports
+          fi
+          echo 'SOURCE_AUDIT_PRIVATE_REPORT_SAVED=true'
