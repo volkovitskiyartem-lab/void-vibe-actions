@@ -1,0 +1,39 @@
+name: VOID VIBE Offline Synthetic CI
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  offline-synthetic:
+    name: void-vibe-offline-synthetic-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12.16'
+      - name: Install the hash-pinned test wheel
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/vv-offline-venv"
+          "$RUNNER_TEMP/vv-offline-venv/bin/python" -m pip --isolated install \
+            --index-url https://pypi.org/simple --disable-pip-version-check \
+            --no-cache-dir --no-deps --only-binary=:all: --require-hashes \
+            -r ci/offline-requirements.txt
+      - name: Run the synthetic Python suite without networking
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/vv-test-home"
+          sudo -n unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" \
+            --clear-groups --no-new-privs -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
+            HOME="$RUNNER_TEMP/vv-test-home" \
+            "$RUNNER_TEMP/vv-offline-venv/bin/python" -B -m unittest discover -s tests -v
