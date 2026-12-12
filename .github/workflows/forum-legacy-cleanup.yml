@@ -78,14 +78,35 @@ jobs:
           set -euo pipefail
           python - <<'PY'
           import asyncio, json, os
+          from contextlib import contextmanager, redirect_stderr, redirect_stdout
+          from enum import Enum
           from pathlib import Path
-          from telethon import TelegramClient, types
-          from telethon.errors import FloodWaitError
-          from telethon.sessions import StringSession
-          from auto_topics import list_forum_topics
-          from forum_legacy_cleanup import compact_record, routing_view
-          from forum_topic_policy import load_policy
-          from telegram_safe_migration import connection_settings
+
+          class Code(Enum):
+              RECEIPTS_READ_FAILED = 'RECEIPTS_READ_FAILED'
+              RECEIPTS_MISMATCH = 'RECEIPTS_MISMATCH'
+              FORUM_READ_FAILED = 'FORUM_READ_FAILED'
+              FORUM_IDENTITY_MISMATCH = 'FORUM_IDENTITY_MISMATCH'
+              TOPICS_READ_FAILED = 'TOPICS_READ_FAILED'
+              TOPIC_SET_MISMATCH = 'TOPIC_SET_MISMATCH'
+              CANDIDATE_METADATA_MISMATCH = 'CANDIDATE_METADATA_MISMATCH'
+              ROUTING_MISMATCH = 'ROUTING_MISMATCH'
+              COPIES_READ_FAILED = 'COPIES_READ_FAILED'
+              COPY_MISMATCH = 'COPY_MISMATCH'
+              FLOOD_WAIT = 'FLOOD_WAIT'
+              UNEXPECTED = 'UNEXPECTED'
+
+          class Blocked(Exception):
+              pass
+
+          @contextmanager
+          def reading(code):
+              try:
+                  yield
+              except FloodWaitError:
+                  raise
+              except Exception:
+                  raise Blocked(code) from None
 
           async def verify():
               data = Path('../progress/data')
@@ -99,42 +120,60 @@ jobs:
               if os.environ['LEGACY_PHASE'] == 'preflight':
                   expected |= selected.keys()
               else:
-                  journal = json.loads((data / 'forum-legacy-cleanup-journal.json').read_text())
-                  if journal['report_digest'] != report['digest'] or {int(i) for i, r in journal['rows'].items() if r['status'] == 'deleted'} != set(selected):
-                      raise RuntimeError('Incomplete private deletion receipts')
+                  with reading(Code.RECEIPTS_READ_FAILED):
+                      journal = json.loads((data / 'forum-legacy-cleanup-journal.json').read_text())
+                      receipts_differ = journal['report_digest'] != report['digest'] or {int(i) for i, r in journal['rows'].items() if r['status'] == 'deleted'} != set(selected)
+                  if receipts_differ:
+                      raise Blocked(Code.RECEIPTS_MISMATCH)
               session, api_id, api_hash = connection_settings()
               records = {r['id']: r for r in audit['records']}
               destinations = sorted({e['destination'] for t in selected.values() for e in t['evidence']})
               async with TelegramClient(StringSession(session), api_id, api_hash, request_retries=4, connection_retries=0, flood_sleep_threshold=90) as client:
-                  forum = await client.get_entity('void_vibe_promo')
+                  with reading(Code.FORUM_READ_FAILED):
+                      forum = await client.get_entity('void_vibe_promo')
                   if forum.id != audit['chat_id'] or not forum.forum:
-                      raise RuntimeError('Forum identity mismatch')
-                  topics = [t for t in await list_forum_topics(client, forum) if isinstance(t, types.ForumTopic)]
+                      raise Blocked(Code.FORUM_IDENTITY_MISMATCH)
+                  with reading(Code.TOPICS_READ_FAILED):
+                      topics = [t for t in await list_forum_topics(client, forum) if isinstance(t, types.ForumTopic)]
                   if {t.id for t in topics} != expected:
-                      raise RuntimeError('Live topic set differs')
+                      raise Blocked(Code.TOPIC_SET_MISMATCH)
                   if os.environ['LEGACY_PHASE'] == 'preflight':
                       if any(t.id in selected and (t.title, t.top_message) != (selected[t.id]['title'], selected[t.id]['top_message']) for t in topics):
-                          raise RuntimeError('Candidate title or top message changed')
+                          raise Blocked(Code.CANDIDATE_METADATA_MISMATCH)
                       if routing_view(topics, policy) != routing_view([t for t in topics if t.id not in selected], policy):
-                          raise RuntimeError('Genre routing differs')
+                          raise Blocked(Code.ROUTING_MISMATCH)
                   for start in range(0, len(destinations), 100):
                       ids = destinations[start:start + 100]
                       actual = {}
-                      for message in await client.get_messages(forum, ids=ids):
-                          row = compact_record(message)
-                          if row is not None:
-                              actual[row['id']] = row
+                      with reading(Code.COPIES_READ_FAILED):
+                          for message in await client.get_messages(forum, ids=ids):
+                              row = compact_record(message)
+                              if row is not None:
+                                  actual[row['id']] = row
                       if actual != {i: records[i] for i in ids}:
-                          raise RuntimeError('Destination copy differs')
+                          raise Blocked(Code.COPY_MISMATCH)
                       await asyncio.sleep(4)
-              print(f'LIVE_TOPICS_VERIFIED={len(expected)} ROOTS={len(roots)} REVIEW={len(retained)} COPIES={len(destinations)}')
+              return len(expected), len(roots), len(retained), len(destinations)
 
           try:
-              asyncio.run(verify())
-          except FloodWaitError as error:
-              raise SystemExit(f'FLOOD_WAIT_SECONDS={max(0, error.seconds) + 5}') from None
-          except Exception as error:
-              raise SystemExit(f'LIVE_VERIFICATION_BLOCKED={type(error).__name__}') from None
+              # Keep dependency output (including imports and teardown) off the public log.
+              with open(os.devnull, 'w') as sink, redirect_stdout(sink), redirect_stderr(sink):
+                  from telethon import TelegramClient, types
+                  from telethon.errors import FloodWaitError
+                  from telethon.sessions import StringSession
+                  from auto_topics import list_forum_topics
+                  from forum_legacy_cleanup import compact_record, routing_view
+                  from forum_topic_policy import load_policy
+                  from telegram_safe_migration import connection_settings
+                  try:
+                      topics, roots, retained, copies = asyncio.run(verify())
+                  except FloodWaitError:
+                      raise Blocked(Code.FLOOD_WAIT) from None
+          except Blocked as error:
+              raise SystemExit(f'LIVE_VERIFICATION_BLOCKED={error.args[0].value}') from None
+          except BaseException:
+              raise SystemExit(f'LIVE_VERIFICATION_BLOCKED={Code.UNEXPECTED.value}') from None
+          print(f'LIVE_TOPICS_VERIFIED={topics} ROOTS={roots} REVIEW={retained} COPIES={copies}')
           PY
       - name: Run approved exact cleanup and persist its private journal
         if: inputs.phase == 'cleanup'
