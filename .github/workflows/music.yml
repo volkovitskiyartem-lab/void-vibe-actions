@@ -58,11 +58,6 @@ jobs:
       MUSIC_TRANSFER_PAUSED: ${{ vars.MUSIC_TRANSFER_PAUSED }}
       ROUTER_PAUSED: ${{ vars.ROUTER_PAUSED }}
       FORUM_MASS_ENABLED: ${{ vars.FORUM_MASS_ENABLED }}
-      ARCHIVE_RETENTION_CHECKS: 'true'
-      IMPORT_RECEIPTS: 'true'
-      ROUTER_STATE_DIR: ${{ github.workspace }}/progress/data
-      SAFE_SUMMARY: ${{ github.workspace }}/transfer-summary.json
-      RUN_MODE: ${{ inputs.mode || 'collect' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -107,6 +102,11 @@ jobs:
         working-directory: app
         id: live
         env:
+          ARCHIVE_RETENTION_CHECKS: 'true'
+          IMPORT_RECEIPTS: 'true'
+          ROUTER_STATE_DIR: ${{ github.workspace }}/progress/data
+          SAFE_SUMMARY: ${{ github.workspace }}/transfer-summary.json
+          RUN_MODE: ${{ inputs.mode || 'collect' }}
           GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
           TG_API_ID: ${{ inputs.mode != 'verify' && secrets.TG_API_ID || '' }}
           TG_API_HASH: ${{ inputs.mode != 'verify' && secrets.TG_API_HASH || '' }}
