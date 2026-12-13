@@ -19,10 +19,17 @@ TOPIC_KEY = "melodic_techno"
 SOURCE, TOPIC_ID = None, None
 phase = "guards"
 sent_requests = 0
+rejections = {}
+
+class PilotBlocked(RuntimeError):
+    pass
+
+def reject(reason):
+    rejections[reason] = rejections.get(reason, 0) + 1
 
 def require(ok, reason):
     if not ok:
-        raise RuntimeError(reason)
+        raise PilotBlocked(reason)
 
 def digest(data):
     return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True,
@@ -148,24 +155,32 @@ async def run():
         require(archive_queue.get_meta(db, "active", False) is False, "archive active")
         phase = "preflight"
         async with asyncio.timeout(210):
+            phase = "connect"
             await client.connect()
+            phase = "authorization"
             require(await client.is_user_authorized(), "authorization")
+            phase = "target_identity"
             target = await client.get_entity(router.TARGET)
             require(isinstance(target, types.Channel) and target.forum and target.id == chat_id,
                     "target identity")
+            phase = "source_identity"
             source = await client.get_entity(SOURCE)
             require(isinstance(source, types.Channel) and
                     (getattr(source, "username", "") or "").casefold() == SOURCE.casefold()
                     and source.id != target.id and not getattr(source, "noforwards", False),
                     "source identity or forwarding restriction")
+            phase = "target_route"
             topics = await router.get_topic_map(client, target)
             require(router.publish_topic_id(topics, TOPIC_KEY) == TOPIC_ID, "target route")
+            phase = "target_head"
             head = await client.get_messages(target, limit=1)
             require(bool(head), "target head")
+            phase = "target_dedup_refresh"
             require(await archive_queue.refresh_target(client, db, target, router, limit=5000,
                                                        budget=120), "target dedupe incomplete")
             require(archive_queue.get_meta(db, "target_refresh_cursor", 0) >= head[0].id,
                     "target index below head")
+            phase = "candidate_selection"
             selected = None
             for item in items:
                 mid = item["source_message_id"]
@@ -173,44 +188,56 @@ async def run():
                     "SELECT 1 FROM processed WHERE source=? AND source_message_id=?",
                     "SELECT 1 FROM drip_queue WHERE source=? AND message_id=?",
                     "SELECT 1 FROM archive_queue WHERE source=? AND message_id=?")):
+                    reject('existing_ledger')
                     continue
                 if any(v.get("source") == SOURCE and v.get("message_id") == mid
                        for v in receipts.values()):
+                    reject('existing_receipt')
                     continue
                 rows = await drip_queue.neighborhood(client, source, mid, router.msg_to_row)
                 idx = next((j for j, row in enumerate(rows) if row["id"] == mid), None)
                 if idx is None:
+                    reject('source_message_unavailable')
                     continue
                 row = rows[idx]
                 msg = row["message"]
                 if not router.is_audio_message(msg) or getattr(msg, "noforwards", False):
+                    reject('source_audio_or_restriction')
                     continue
                 if getattr(getattr(msg, "peer_id", None), "channel_id", None) != source.id:
+                    reject('peer_mismatch')
                     continue
                 if stamp(msg)["date_msk"] != item["source_date"] or any(
                     row.get(k) != item.get(v) for k, v in (
                         ("artist", "artist"), ("title", "title"), ("filename", "filename"),
                         ("duration", "duration_seconds"))):
+                    reject('metadata_changed')
                     continue
                 performer, title, duration = router.audio_metadata(msg)
                 media = router.make_media_key(msg)
                 track = router.track_identity_key(performer, title, router.document_filename(msg), duration)
                 if not media or not track or router.duplicate_seen(db, media, track):
+                    reject('duplicate_or_missing_identity')
                     continue
                 decision, context = router.classify_row(idx, rows)
                 if decision.topic_key != TOPIC_KEY or router.publish_topic_id(topics, decision.topic_key) != TOPIC_ID:
+                    reject('route_changed')
                     continue
                 cover = router.artwork_for_track(idx, rows, performer, title, router.document_filename(msg), context)
                 if not cover or cover[0].get("artwork_thumbnail") or not router.is_cover_message(cover[0]["message"]):
+                    reject('cover_missing_or_invalid')
                     continue
                 if getattr(cover[0]["message"], "noforwards", False):
+                    reject('cover_restricted')
                     continue
                 if db.execute("SELECT 1 FROM release_cards WHERE source=? AND source_message_id=?",
                               (SOURCE, mid)).fetchone():
+                    reject('existing_release_card')
                     continue
                 selected = (row, idx, rows, decision, context, cover[0], media, track)
                 break
             require(selected is not None, "no eligible complete pair in approved scope")
+            phase = "target_final_head"
             last = await client.get_messages(target, limit=1)
             require(last and last[0].id <= archive_queue.get_meta(db, "target_refresh_cursor", 0),
                     "target drift")
@@ -218,6 +245,7 @@ async def run():
         mid = row["id"]
         prepared = {"cover_source_id": cover["id"], "caption": router.presentation_caption(row, context)}
         require(prepared["caption"].strip(), "empty presentation")
+        phase = "state_final_check"
         mirror.check()
         phase = "durable_intent"
         atomic_json(marker, {"schema":1, "scope":SCOPE_HASH, "source":SOURCE,
@@ -263,6 +291,8 @@ if __name__ == "__main__":
     except BaseException as exc:
         output.write_text(json.dumps({"status":"STOP", "phase":phase,
                                       "error_type":type(exc).__name__,
+                                      "reason":str(exc) if isinstance(exc, PilotBlocked) else None,
+                                      "candidate_rejections":rejections,
                                       "media_requests":sent_requests}))
         raise SystemExit(1) from None
     output.write_text(json.dumps({"status":"VERIFIED", "tracks":1, "media_requests":sent_requests,
