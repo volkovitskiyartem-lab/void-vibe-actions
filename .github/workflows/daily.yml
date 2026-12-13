@@ -8,6 +8,8 @@ on:
     # Prewarm at 10:17 Moscow, then wait locally until 11:00.
     - cron: '17 7 * * *'
     - cron: '7,27 8 * * *'
+  issue_comment:
+    types: [created]
   workflow_dispatch:
     inputs:
       mode:
@@ -19,14 +21,32 @@ permissions:
   contents: read
 # Independent editorial pipeline with a dedicated TG_DAILY_SESSION.
 concurrency:
-  group: void-vibe-daily-track
+  group: ${{ github.event_name == 'issue_comment' && format('void-vibe-daily-relay-{0}', github.run_id) || 'void-vibe-daily-track' }}
   cancel-in-progress: false
 jobs:
+  reserve-probe:
+    if: >-
+      github.event_name == 'issue_comment' &&
+      github.event.issue.number == 83 &&
+      github.event.sender.id == 308332801 &&
+      github.event.comment.body == 'daily-track:probe'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo 'Cloud reserve signal accepted. This probe cannot publish.'
   daily:
     concurrency:
       group: void-vibe-daily-session
       cancel-in-progress: false
-    if: vars.PUBLIC_RUNNER_ENABLED == 'true' && github.ref == 'refs/heads/main' && vars.ROUTER_PAUSED != 'true' && vars.DAILY_TRACK_PAUSED != 'true'
+    if: >-
+      vars.PUBLIC_RUNNER_ENABLED == 'true' &&
+      github.ref == 'refs/heads/main' &&
+      vars.ROUTER_PAUSED != 'true' &&
+      vars.DAILY_TRACK_PAUSED != 'true' &&
+      (github.event_name != 'issue_comment' ||
+      (github.event.issue.number == 83 &&
+      github.event.sender.id == 308332801 &&
+      github.event.comment.body == 'daily-track:publish'))
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -34,8 +54,23 @@ jobs:
       ROUTER_STATE_DIR: ${{ github.workspace }}/progress/data
       # Explicit publication commit is an alternative to workflow_dispatch.
       # Normal code pushes still collect only; date/history guards prevent duplicate posts.
-      DAILY_MODE: ${{ inputs.mode || (github.event_name == 'push' && (startsWith(github.event.head_commit.message, '[daily-publish] ') || startsWith(github.event.head_commit.message, '[daily-timed] ')) && 'publish') || ((github.event.schedule == '17 7 * * *' || github.event.schedule == '7,27 8 * * *') && 'publish') || 'collect' }}
+      RESERVE_SIGNAL_AT: ${{ github.event.comment.created_at }}
+      DAILY_MODE: ${{ inputs.mode || (github.event_name == 'issue_comment' && 'publish') || (github.event_name == 'push' && (startsWith(github.event.head_commit.message, '[daily-publish] ') || startsWith(github.event.head_commit.message, '[daily-timed] ')) && 'publish') || ((github.event.schedule == '17 7 * * *' || github.event.schedule == '7,27 8 * * *') && 'publish') || 'collect' }}
     steps:
+      - name: Check cloud reserve publication window
+        if: github.event_name == 'issue_comment'
+        run: |
+          python3 - <<'PY'
+          import os
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+
+          zone = ZoneInfo("Europe/Moscow")
+          now = datetime.now(zone)
+          signal = datetime.fromisoformat(os.environ["RESERVE_SIGNAL_AT"].replace("Z", "+00:00")).astimezone(zone)
+          if signal.date() != now.date() or signal > now or not (11 <= signal.hour <= now.hour < 13):
+              raise SystemExit("Reserve signal or runner start is outside today's 11:00–12:59 Moscow window.")
+          PY
       - uses: actions/checkout@v4
         with:
           repository: volkovitskiyartem-lab/void-vibe-router
@@ -84,6 +119,8 @@ jobs:
           from zoneinfo import ZoneInfo
           zone = ZoneInfo("Europe/Moscow")
           now = datetime.now(zone)
+          if os.environ.get("RESERVE_SIGNAL_AT") and not 11 <= now.hour < 13:
+              raise SystemExit("Cloud reserve publication window has closed.")
           state = Path(os.environ["ROUTER_STATE_DIR"])
           history = json.loads((state / "daily_history.json").read_text()) if (state / "daily_history.json").exists() else {"posts": []}
           already_sent = any(p.get("date") == now.date().isoformat() and p.get("status") == "sent" for p in history["posts"])
