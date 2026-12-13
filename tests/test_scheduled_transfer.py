@@ -55,6 +55,12 @@ class QueueGate(unittest.TestCase):
         self.assertEqual(job["env"]["FORUM_COMPACT_ROUTING"], "true")
         self.assertIn("vars.MUSIC_TRANSFER_PAUSED == 'false'",job["if"])
         self.assertIn("vars.FORUM_MASS_ENABLED == 'false'",job["if"])
+        # Receipt-enabled production sends pass request_key to Telegram. Legacy
+        # test doubles must only see the offline configuration.
+        live = next(s for s in job["steps"] if s.get("id") == "live")
+        for name in ("IMPORT_RECEIPTS", "ARCHIVE_RETENTION_CHECKS"):
+            self.assertNotIn(name,job["env"])
+            self.assertEqual(live["env"][name], "true")
         for step in job["steps"]:
             if step.get("uses","").startswith("actions/checkout"):
                 self.assertEqual(step["with"]["persist-credentials"], "false")
