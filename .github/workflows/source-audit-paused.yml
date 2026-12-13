@@ -1,6 +1,13 @@
 name: VOID VIBE paused transfer source audit (read-only)
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Paused read-only audit or incremental candidate preview
+        type: choice
+        required: true
+        default: coverage
+        options: [coverage, preview]
   pull_request:
     paths:
       - '.github/workflows/source-audit-paused.yml'
@@ -20,7 +27,7 @@ jobs:
         run: ruby tests/source_audit_paused_workflow_test.rb
 
   audit:
-    if: github.repository == 'volkovitskiyartem-lab/void-vibe-actions' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && vars.PUBLIC_RUNNER_ENABLED == 'true' && vars.ROUTER_PAUSED != 'true' && vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'false'
+    if: github.repository == 'volkovitskiyartem-lab/void-vibe-actions' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && vars.PUBLIC_RUNNER_ENABLED == 'true' && vars.ROUTER_PAUSED != 'true' && vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'false' && inputs.mode != 'preview'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
@@ -83,3 +90,100 @@ jobs:
             git push origin HEAD:coverage-reports
           fi
           echo 'SOURCE_AUDIT_PRIVATE_REPORT_SAVED=true'
+
+  preview:
+    if: github.repository == 'volkovitskiyartem-lab/void-vibe-actions' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && vars.PUBLIC_RUNNER_ENABLED == 'true' && vars.ROUTER_PAUSED != 'true' && vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'false' && inputs.mode == 'preview'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: music-router
+      cancel-in-progress: false
+    env:
+      MUSIC_TRANSFER_PAUSED: ${{ vars.MUSIC_TRANSFER_PAUSED }}
+      FORUM_MASS_ENABLED: ${{ vars.FORUM_MASS_ENABLED }}
+      ROUTER_PAUSED: ${{ vars.ROUTER_PAUSED }}
+      FORUM_COMPACT_ROUTING: 'true'
+      ROUTER_STATE_DIR: ${{ github.workspace }}/preview-scratch
+      ROUTER_SOURCE_DB: ${{ github.workspace }}/progress/data/router.sqlite3
+      ROUTER_PREVIEW_OUTPUT: ${{ github.workspace }}/preview-report.json
+    steps:
+      - name: Checkout existing immutable preview code
+        uses: actions/checkout@v4
+        with:
+          repository: volkovitskiyartem-lab/void-vibe-router
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: 5e55496cfaff20e7f7f358fc0aa1e9b965144b8e
+          persist-credentials: false
+          path: app
+      - name: Read pinned state and existing private report branch
+        working-directory: app
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          git config user.name 'music-router'
+          git config user.email 'music-router@users.noreply.github.com'
+          git fetch --depth=1 origin refs/heads/router-state:refs/remotes/origin/router-state refs/heads/coverage-reports:refs/remotes/origin/coverage-reports
+          test "$(git rev-parse origin/router-state)" = ddae4746bf5b5ba7aeac85083f4fcda1aec1732a
+          git worktree add ../progress --detach origin/router-state
+          git worktree add ../audit -B coverage-reports origin/coverage-reports
+          test -f "$ROUTER_SOURCE_DB"
+          test -z "$(git -C ../progress status --porcelain)"
+          for suffix in -wal -shm -journal; do test ! -s "$ROUTER_SOURCE_DB$suffix"; done
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install existing private reader dependencies
+        working-directory: app
+        run: python -m pip install -r requirements.txt
+      - name: Preview new audio without queue or cursor writes
+        id: preview
+        working-directory: app
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$ROUTER_STATE_DIR"
+          before="$(sha256sum "$ROUTER_SOURCE_DB" | cut -d' ' -f1)"
+          rc=0
+          python source_incremental_preview.py > "$RUNNER_TEMP/preview-private.log" 2>&1 || rc=$?
+          test "$before" = "$(sha256sum "$ROUTER_SOURCE_DB" | cut -d' ' -f1)"
+          test -z "$(git -C ../progress status --porcelain)"
+          for suffix in -wal -shm -journal; do test ! -s "$ROUTER_SOURCE_DB$suffix"; done
+          echo 'ROUTER_STATE_UNCHANGED=true'
+          if test -s "$ROUTER_PREVIEW_OUTPUT"; then
+            python - <<'PY_REPORT'
+          import json, os
+          from pathlib import Path
+          d=json.loads(Path(os.environ['ROUTER_PREVIEW_OUTPUT']).read_text())
+          for i,s in enumerate(d.get('sources', []),1):
+              c=s['counts']
+              print(json.dumps({'source_index':i,'scanned':int(s['scanned_messages']),'audio':int(c['audio_observed']),'candidates':int(c['candidate']),'complete':bool(s['complete_to_captured_latest'])}))
+          print('PREVIEW_SOURCES_COMPLETED='+str(len(d.get('sources',[]))))
+          PY_REPORT
+            echo 'report_ready=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'PRIVATE_PREVIEW_MISSING=true'
+            exit 1
+          fi
+          exit "$rc"
+      - name: Save preview only to private reports branch
+        if: always() && steps.preview.outputs.report_ready == 'true'
+        working-directory: audit
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -s "$ROUTER_PREVIEW_OUTPUT"
+          mkdir -p reports
+          dest="reports/source_incremental_preview-${GITHUB_RUN_ID}.json"
+          test ! -e "$dest"
+          cp "$ROUTER_PREVIEW_OUTPUT" "$dest"
+          git add -- "$dest"
+          git commit -m 'Save private paused incremental preview'
+          git push origin HEAD:coverage-reports
+          echo 'PRIVATE_PREVIEW_SAVED=true'

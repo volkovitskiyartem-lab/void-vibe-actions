@@ -54,3 +54,23 @@ serialized = File.read(path)
 raise 'public artifacts are forbidden' if serialized.include?('upload-artifact')
 raise 'write permission is forbidden' if serialized.include?('contents: write') || serialized.include?('actions: write')
 puts 'PAUSED_READ_ONLY_SOURCE_AUDIT_WORKFLOW=PASS'
+# Static contract for the opt-in preview mode.
+preview = jobs.fetch('preview')
+mode = triggers.dig('workflow_dispatch', 'inputs', 'mode')
+raise 'default audit behavior changed' unless mode['default'] == 'coverage' && mode['options'] == ['coverage', 'preview']
+raise 'preview must be manual and mutually exclusive' unless preview['if'] == condition.sub(" && inputs.mode != 'preview'", " && inputs.mode == 'preview'") && condition.end_with?(" && inputs.mode != 'preview'")
+raise 'preview must share the router lock' unless preview['concurrency'] == concurrency
+raise 'preview timeout missing' unless preview['timeout-minutes'] == 25
+ps = preview.fetch('steps')
+checkout = ps.find { |s| s['name'] == 'Checkout existing immutable preview code' }.fetch('with')
+raise 'preview revision changed' unless checkout['repository'] == 'volkovitskiyartem-lab/void-vibe-router' && checkout['ref'] == '5e55496cfaff20e7f7f358fc0aa1e9b965144b8e' && checkout['persist-credentials'] == false
+pstate = ps.find { |s| s['name'] == 'Read pinned state and existing private report branch' }.fetch('run')
+raise 'preview state not pinned and detached' unless pstate.include?('ddae4746bf5b5ba7aeac85083f4fcda1aec1732a') && pstate.include?('git worktree add ../progress --detach origin/router-state')
+reader = ps.find { |s| s['id'] == 'preview' }
+raise 'unexpected Telegram access outside reader' unless ps.select { |s| s.fetch('env', {}).keys.any? { |k| k.start_with?('TG_') } } == [reader]
+raise 'scratch not separate' unless preview['env']['ROUTER_STATE_DIR'].include?('preview-scratch') && preview['env']['ROUTER_SOURCE_DB'].include?('/progress/data/router.sqlite3')
+raise 'preview read and integrity gate missing' unless reader['run'].include?('python source_incremental_preview.py') && reader['run'].scan('sha256sum').length == 2 && reader['run'].include?('report_ready=true')
+psave = ps.find { |s| s['name'] == 'Save preview only to private reports branch' }
+raise 'preview report gate missing' unless psave['if'] == "always() && steps.preview.outputs.report_ready == 'true'"
+raise 'report must be uniquely named and private' unless psave['run'].include?('source_incremental_preview-${GITHUB_RUN_ID}.json') && psave['run'].include?('git push origin HEAD:coverage-reports') && !psave['run'].include?('HEAD:router-state') && !psave['run'].include?('HEAD:main')
+puts 'PAUSED_INCREMENTAL_PREVIEW_WRAPPER=PASS'
