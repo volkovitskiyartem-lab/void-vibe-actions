@@ -80,6 +80,7 @@ class Delta(unittest.IsolatedAsyncioTestCase):
 
     async def refresh(self, history, db, target, router, **kwargs):
         self.assertEqual(history.head, 13)
+        history.observed = (13, "m", "t")
         db.execute("INSERT INTO target_audio VALUES (11,'new','other')")
         db.execute("UPDATE archive_meta SET value='13' WHERE key='target_refresh_cursor'")
         return True
@@ -93,6 +94,29 @@ class Delta(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.run_delta(self.refresh), 13)
         self.router.check_imported_audio.assert_awaited_once()
         self.assertEqual(self.db.execute("SELECT count(*) FROM target_audio").fetchone(), (3,))
+
+    async def test_verified_filename_key_survives_refresh(self):
+        async def no_tags(history, db, target, router, **kw):
+            db.execute("UPDATE target_audio SET track_key='' WHERE message_id=13")
+            return await self.refresh(history, db, target, router, **kw)
+        self.assertEqual(await self.run_delta(no_tags), 13)
+        self.assertEqual(self.db.execute("SELECT track_key FROM target_audio WHERE message_id=13").fetchone(),
+                         ("t",))
+
+    async def test_no_repair_without_matching_live_identity(self):
+        self.db.execute("UPDATE target_audio SET track_key='' WHERE message_id=13")
+        for observed in (None, (13, "changed", "t"), (13, "m", "wrong"), (14, "m", "t")):
+            with self.assertRaises(pilot.PilotBlocked):
+                pilot.reconcile_verified_key(self.db, (13, "m", "t"), observed)
+        self.assertEqual(self.db.execute("SELECT track_key FROM target_audio WHERE message_id=13").fetchone(),
+                         ("",))
+
+    async def test_never_overwrite_different_key(self):
+        for field in ("track_key", "media_key"):
+            self.db.execute("UPDATE target_audio SET track_key='t',media_key='m' WHERE message_id=13")
+            self.db.execute(f"UPDATE target_audio SET {field}='different' WHERE message_id=13")
+            with self.assertRaises(pilot.PilotBlocked):
+                pilot.reconcile_verified_key(self.db, (13, "m", "t"), (13, "m", "t"))
 
     async def test_no_unverified_index_exception(self):
         self.receipt["phase"] = "audio_sent"
