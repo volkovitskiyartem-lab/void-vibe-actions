@@ -21,6 +21,7 @@ SOURCE, TOPIC_ID = None, None
 phase = "guards"
 sent_requests = 0
 rejections = {}
+flood_wait_seconds = None
 
 class PilotBlocked(RuntimeError):
     pass
@@ -56,6 +57,28 @@ def read_scope(path):
              "report_ref": REPORT_REF, "report_sha256": REPORT_HASH}
     require(len(items) == 10 and digest(scope) == SCOPE_HASH, "scope changed")
     return items
+
+async def read_candidate_context(client, source, items, to_row, before, after):
+    """Read the union of the already approved candidate neighborhoods once."""
+    mids = sorted({i["source_message_id"] for i in items})
+    require(len(mids) == len(items) == 10, "candidate scope")
+    lo, hi = max(1, mids[0] - before), mids[-1] + after
+    require(hi - lo + 1 <= 165, "candidate context cap")
+    require(all(b - a <= before + after + 1 for a, b in zip(mids, mids[1:])),
+            "disconnected candidate context")
+    rows = []
+    last = lo - 1
+    async for msg in client.iter_messages(source, min_id=lo - 1, max_id=hi + 1,
+                                          reverse=True, limit=hi - lo + 1, wait_time=1.0):
+        mid = getattr(msg, "id", None)
+        require(type(mid) is int and last < mid <= hi, "candidate history order or bound")
+        require(getattr(getattr(msg, "peer_id", None), "channel_id", None) == source.id,
+                "candidate history peer")
+        require(bool(getattr(msg, "date", None)), "candidate history date")
+        rows.append(to_row(msg))
+        last = mid
+    return {mid: [row for row in rows if max(1, mid-before) <= row["id"] <= mid+after]
+            for mid in mids}
 
 class StateMirror:
     def __init__(self, root):
@@ -126,7 +149,7 @@ async def run():
 
     class BoundedClient(TelegramClient):
         async def _call(self, sender, request, *args, **kwargs):
-            global sent_requests
+            global sent_requests, flood_wait_seconds
             requests = request if isinstance(request, (tuple, list)) else [request]
             for req in requests:
                 if isinstance(req, functions.messages.SendMediaRequest):
@@ -134,8 +157,9 @@ async def run():
                     sent_requests += 1
             try:
                 return await super()._call(sender, request, *args, **kwargs)
-            except FloodWaitError:
-                raise RuntimeError("FloodWait; stop without retry") from None
+            except FloodWaitError as exc:
+                flood_wait_seconds = int(exc.seconds)
+                raise PilotBlocked("FLOODWAIT; stop without retry") from None
 
     class DurableReceipts(Receipts):
         def save(self, key, **values):
@@ -147,6 +171,7 @@ async def run():
     session, api_id, api_hash = connection_settings()
     client = BoundedClient(StringSession(session), api_id, api_hash,
                            request_retries=0, connection_retries=0, auto_reconnect=False,
+                           raise_last_call_error=True,
                            flood_sleep_threshold=0, timeout=10, receive_updates=False)
     db = sqlite3.connect(state / "router.sqlite3")
     try:
@@ -189,6 +214,9 @@ async def run():
                 validate_page(db, baseline, head[0].id)
             require(archive_queue.get_meta(db, "target_refresh_cursor", 0) >= head[0].id,
                     "target index below head")
+            phase = "candidate_history"
+            neighborhoods = await read_candidate_context(client, source, items, router.msg_to_row,
+                                                         drip_queue.CONTEXT_BEFORE, drip_queue.CONTEXT_AFTER)
             phase = "candidate_selection"
             selected = None
             for item in items:
@@ -203,7 +231,7 @@ async def run():
                        for v in receipts.values()):
                     reject('existing_receipt')
                     continue
-                rows = await drip_queue.neighborhood(client, source, mid, router.msg_to_row)
+                rows = neighborhoods[mid]
                 idx = next((j for j, row in enumerate(rows) if row["id"] == mid), None)
                 if idx is None:
                     reject('source_message_unavailable')
@@ -228,11 +256,15 @@ async def run():
                 if not media or not track or router.duplicate_seen(db, media, track):
                     reject('duplicate_or_missing_identity')
                     continue
+                phase = "candidate_classification"
                 decision, context = router.classify_row(idx, rows)
+                phase = "candidate_selection"
                 if decision.topic_key != TOPIC_KEY or router.publish_topic_id(topics, decision.topic_key) != TOPIC_ID:
                     reject('route_changed')
                     continue
+                phase = "candidate_artwork"
                 cover = router.artwork_for_track(idx, rows, performer, title, router.document_filename(msg), context)
+                phase = "candidate_selection"
                 if not cover or cover[0].get("artwork_thumbnail") or not router.is_cover_message(cover[0]["message"]):
                     reject('cover_missing_or_invalid')
                     continue
@@ -302,6 +334,7 @@ if __name__ == "__main__":
                                       "error_type":type(exc).__name__,
                                       "reason":str(exc) if isinstance(exc, PilotBlocked) else None,
                                       "candidate_rejections":rejections,
+                                      "flood_wait_seconds":flood_wait_seconds,
                                       "media_requests":sent_requests}))
         raise SystemExit(1) from None
     output.write_text(json.dumps({"status":"VERIFIED", "tracks":1, "media_requests":sent_requests,
