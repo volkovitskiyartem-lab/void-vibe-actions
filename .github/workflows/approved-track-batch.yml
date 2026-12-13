@@ -1,0 +1,91 @@
+name: VOID VIBE approved ten-track batch
+on:
+  workflow_dispatch:
+    inputs:
+      scope_digest:
+        description: Owner-approved private list digest (ten tracks)
+        required: true
+        type: string
+      confirm_transfer:
+        description: Owner confirms rights and approves up to ten pairs and receipt updates
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: void-vibe-music-transfer
+  cancel-in-progress: false
+jobs:
+  batch:
+    if: github.repository == 'volkovitskiyartem-lab/void-vibe-actions' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.confirm_transfer == true && inputs.scope_digest == '54b8ed54912938457e2bad4fb22aa3c4836ed5d95e68280abcdd64d8c7587dc3' && vars.PUBLIC_RUNNER_ENABLED == 'true' && vars.ROUTER_PAUSED != 'true' && vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    concurrency:
+      group: music-router
+      cancel-in-progress: false
+    env:
+      BATCH_STAGE: ten
+      BATCH_RIGHTS: ${{ inputs.confirm_transfer }}
+      MUSIC_TRANSFER_PAUSED: ${{ vars.MUSIC_TRANSFER_PAUSED }}
+      FORUM_MASS_ENABLED: ${{ vars.FORUM_MASS_ENABLED }}
+      ROUTER_PAUSED: ${{ vars.ROUTER_PAUSED }}
+      FORUM_COMPACT_ROUTING: 'true'
+      ARCHIVE_RETENTION_CHECKS: 'true'
+      IMPORT_RECEIPTS: 'true'
+      ROUTER_STATE_DIR: ${{ github.workspace }}/progress/data
+      PILOT_REPORT: ${{ github.workspace }}/report/reports/source_incremental_preview-49143807444.json
+      PILOT_SUMMARY: ${{ github.workspace }}/pilot-summary.json
+      PILOT_APPROVAL: ${{ inputs.scope_digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          path: control
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: volkovitskiyartem-lab/void-vibe-router
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: bd7ea5947b60fba7725a445966175f74183ff57a
+          persist-credentials: false
+          path: app
+      - name: Verify private state and report revisions
+        working-directory: app
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          gh auth setup-git
+          git config user.name 'music-router'
+          git config user.email 'music-router@users.noreply.github.com'
+          git fetch --depth=1 origin refs/heads/router-state:refs/remotes/origin/router-state
+          test "$(git rev-parse origin/router-state)" = 716a64f1e45ecacbecdc26e6cf1bb030784528bf
+          git worktree add ../progress -B router-state origin/router-state
+          git fetch --depth=1 origin 30992cf18c3d585b0075358fd817e54ede8a63ca
+          git worktree add --detach ../report 30992cf18c3d585b0075358fd817e54ede8a63ca
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12.16'
+      - name: Install existing pinned private dependencies
+        working-directory: app
+        run: python -m pip install -r requirements.txt
+      - name: Execute up to ten approved complete pairs
+        working-directory: app
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          PYTHONPATH: ${{ github.workspace }}/app
+        run: |
+          set -euo pipefail
+          umask 077
+          rc=0
+          python -B ../control/scripts/approved_one_track_pilot.py > "$RUNNER_TEMP/pilot-private.log" 2>&1 || rc=$?
+          if test -s "$PILOT_SUMMARY"; then
+            cat "$PILOT_SUMMARY"
+          else
+            echo 'PILOT_STOPPED_WITHOUT_SUMMARY=true'
+          fi
+          exit "$rc"
