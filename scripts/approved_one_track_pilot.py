@@ -11,7 +11,8 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
-STATE_REF = "ddae4746bf5b5ba7aeac85083f4fcda1aec1732a"
+SCOPE_STATE_REF = "ddae4746bf5b5ba7aeac85083f4fcda1aec1732a"
+STATE_REF = "ffb60c2561614dab55f4cb88e987731ce6597b70"
 REPORT_REF = "30992cf18c3d585b0075358fd817e54ede8a63ca"
 REPORT_HASH = "9794e294042061e417865c205519d94d8dbcc579a3df267a37cbf7e710859177"
 SCOPE_HASH = "62e05c70229bed5accdc21afd3266fbd7cf98f4204a4d9dda4107e4b071c0ab9"
@@ -51,7 +52,7 @@ def read_scope(path):
                     and 0 < (i.get("duration_seconds") or 0) < 1200),
                    key=lambda i: i["source_message_id"])[:10]
     scope = {"schema": 1, "source": SOURCE, "topic_key": TOPIC_KEY, "topic_id": TOPIC_ID,
-             "max_tracks": 1, "candidates": items, "state": STATE_REF,
+             "max_tracks": 1, "candidates": items, "state": SCOPE_STATE_REF,
              "report_ref": REPORT_REF, "report_sha256": REPORT_HASH}
     require(len(items) == 10 and digest(scope) == SCOPE_HASH, "scope changed")
     return items
@@ -176,8 +177,16 @@ async def run():
             head = await client.get_messages(target, limit=1)
             require(bool(head), "target head")
             phase = "target_dedup_refresh"
-            require(await archive_queue.refresh_target(client, db, target, router, limit=5000,
-                                                       budget=120), "target dedupe incomplete")
+            # The completed separate index refresh is the admitted baseline.
+            # Only catch up a small, fixed delta if new target messages appeared.
+            from paused_target_dedupe_refresh import HistoryOnly, snapshot, validate_page
+            baseline = snapshot(db)
+            if head[0].id > baseline["cursor"]:
+                history = HistoryOnly(client, target, head[0].id)
+                require(await archive_queue.refresh_target(history, db, target, router,
+                                                            limit=300, budget=60),
+                        "new target delta incomplete")
+                validate_page(db, baseline, head[0].id)
             require(archive_queue.get_meta(db, "target_refresh_cursor", 0) >= head[0].id,
                     "target index below head")
             phase = "candidate_selection"
