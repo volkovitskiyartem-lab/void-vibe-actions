@@ -1,0 +1,87 @@
+name: VOID VIBE paused target dedupe refresh
+on:
+  workflow_dispatch:
+    inputs:
+      expected_state:
+        description: Exact current private router-state commit approved for index refresh
+        type: string
+        required: true
+      confirm_refresh:
+        description: Approve updating only the target duplicate index
+        type: boolean
+        default: false
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: void-vibe-music-transfer
+  cancel-in-progress: false
+jobs:
+  refresh:
+    if: github.repository == 'volkovitskiyartem-lab/void-vibe-actions' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.confirm_refresh == true && vars.PUBLIC_RUNNER_ENABLED == 'true' && vars.ROUTER_PAUSED != 'true' && vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'false'
+    concurrency:
+      group: music-router
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MUSIC_TRANSFER_PAUSED: ${{ vars.MUSIC_TRANSFER_PAUSED }}
+      PUBLIC_RUNNER_ENABLED: ${{ vars.PUBLIC_RUNNER_ENABLED }}
+      ROUTER_PAUSED: ${{ vars.ROUTER_PAUSED }}
+      FORUM_MASS_ENABLED: ${{ vars.FORUM_MASS_ENABLED }}
+      INDEX_REFRESH_CONFIRMED: ${{ inputs.confirm_refresh }}
+      INDEX_EXPECTED_STATE: ${{ inputs.expected_state }}
+      INDEX_STATE_ROOT: ${{ github.workspace }}/progress
+      ROUTER_STATE_DIR: ${{ github.workspace }}/index-scratch
+      INDEX_SUMMARY: ${{ github.workspace }}/index-summary.json
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: control
+      - uses: actions/checkout@v4
+        with:
+          repository: volkovitskiyartem-lab/void-vibe-router
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: bd7ea5947b60fba7725a445966175f74183ff57a
+          persist-credentials: false
+          path: app
+      - name: Verify exact private state
+        working-directory: app
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$INDEX_EXPECTED_STATE" =~ ^[0-9a-f]{40}$ ]]
+          gh auth setup-git
+          git config user.name 'music-router'
+          git config user.email 'music-router@users.noreply.github.com'
+          git fetch --depth=1 origin refs/heads/router-state:refs/remotes/origin/router-state
+          test "$(git rev-parse origin/router-state)" = "$INDEX_EXPECTED_STATE"
+          git worktree add ../progress -B router-state origin/router-state
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install existing reader dependencies
+        working-directory: app
+        run: python -m pip install -r requirements.txt
+      - name: Refresh only target duplicate index and preserve page checkpoints
+        working-directory: app
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          PYTHONPATH: ${{ github.workspace }}/app
+        run: |
+          set -euo pipefail
+          umask 077
+          rc=0
+          python -B ../control/scripts/paused_target_dedupe_refresh.py > "$RUNNER_TEMP/index-private.log" 2>&1 || rc=$?
+          if test -s "$INDEX_SUMMARY"; then
+            cat "$INDEX_SUMMARY"
+          else
+            echo 'INDEX_REFRESH_STOPPED_WITHOUT_SUMMARY=true'
+          fi
+          exit "$rc"
