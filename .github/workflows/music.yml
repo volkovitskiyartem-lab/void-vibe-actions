@@ -1,18 +1,11 @@
 name: VOID VIBE daily collect and drip publishing
 on:
-  # A change to this file can safely recover a missed scheduler event.
-  push:
-    branches: [main]
-    paths: ['.github/workflows/music.yml']
   schedule:
-    - cron: '17,37,53 7 * * *'  # 10:17/10:37/10:53 MSK: collect with safeguards
-    - cron: '30,47 8 * * *'    # 11:30/11:47 MSK: publish with fallback
-    - cron: '30,47 12 * * *'   # 15:30/15:47 MSK: publish with fallback
-    - cron: '30,47 16 * * *'   # 19:30/19:47 MSK: publish with fallback
+    - cron: '17 * * * *'  # Incremental catch-up and recovery of a missed continuation.
   workflow_dispatch:
     inputs:
       mode:
-        description: Verify routing, import music, or recover a stale marker
+        description: Offline verify, collect, publish or manual maintenance
         required: true
         default: verify
         type: choice
@@ -43,20 +36,112 @@ concurrency:
   group: void-vibe-music-transfer
   cancel-in-progress: false
 jobs:
+  queue:
+    if: >-
+      github.repository == 'volkovitskiyartem-lab/void-vibe-actions' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
+      vars.PUBLIC_RUNNER_ENABLED == 'true' && vars.ROUTER_PAUSED != 'true' &&
+      vars.FORUM_MASS_ENABLED == 'false' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.mode == 'verify') ||
+       (vars.MUSIC_TRANSFER_PAUSED == 'false' &&
+        (github.event_name == 'schedule' ||
+         (github.event_name == 'workflow_dispatch' &&
+          (inputs.mode == 'collect' || inputs.mode == 'publish' || inputs.mode == 'import')))))
+    concurrency:
+      group: music-router
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      FORUM_COMPACT_ROUTING: 'true'
+      PUBLIC_RUNNER_ENABLED: ${{ vars.PUBLIC_RUNNER_ENABLED }}
+      MUSIC_TRANSFER_PAUSED: ${{ vars.MUSIC_TRANSFER_PAUSED }}
+      ROUTER_PAUSED: ${{ vars.ROUTER_PAUSED }}
+      FORUM_MASS_ENABLED: ${{ vars.FORUM_MASS_ENABLED }}
+      ARCHIVE_RETENTION_CHECKS: 'true'
+      IMPORT_RECEIPTS: 'true'
+      ROUTER_STATE_DIR: ${{ github.workspace }}/progress/data
+      SAFE_SUMMARY: ${{ github.workspace }}/transfer-summary.json
+      RUN_MODE: ${{ inputs.mode || 'collect' }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: control
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: volkovitskiyartem-lab/void-vibe-router
+          ref: 4372b800c79c4064e56e7d8f940c35839356b2ab
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: app
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12.16'
+      - name: Validate pinned importer offline
+        working-directory: app
+        env:
+          FORUM_COMPACT_ROUTING: 'false'
+          ROUTER_STATE_DIR: ${{ runner.temp }}/offline
+        run: |
+          set -euo pipefail
+          umask 077
+          python -m pip install -r requirements.txt
+          for suite in test_router test_schedule test_incremental_sync test_drip_queue test_dedupe test_topics test_release_card test_archive test_auto_topics test_maintenance test_import_retention test_genre_rules test_archive_safety test_genre_review test_forum_execution test_forum_topic_policy; do
+            python -B "$suite.py" > "$RUNNER_TEMP/$suite.log" 2>&1 || { echo "Failed offline suite: $suite"; exit 1; }
+          done
+      - name: Open existing private progress
+        working-directory: app
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          gh auth setup-git
+          git config user.name 'music-router'
+          git config user.email 'music-router@users.noreply.github.com'
+          git fetch --depth=1 origin refs/heads/router-state:refs/remotes/origin/router-state
+          git worktree add ../progress -B router-state origin/router-state
+          echo "START_STATE=$(git rev-parse origin/router-state)" >> "$GITHUB_ENV"
+      - name: Run existing private queue and verify checkpoints
+        working-directory: app
+        id: live
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          TG_API_ID: ${{ inputs.mode != 'verify' && secrets.TG_API_ID || '' }}
+          TG_API_HASH: ${{ inputs.mode != 'verify' && secrets.TG_API_HASH || '' }}
+          TG_SESSION: ${{ inputs.mode != 'verify' && secrets.TG_SESSION || '' }}
+          PYTHONPATH: ${{ github.workspace }}/app
+        run: |
+          set -euo pipefail
+          umask 077
+          rc=0
+          python -B ../control/scripts/scheduled_transfer.py > "$RUNNER_TEMP/private.log" 2>&1 || rc=$?
+          test -s "$SAFE_SUMMARY"
+          cat "$SAFE_SUMMARY"
+          echo
+          test "$rc" = 0 || exit "$rc"
+          echo "next=$(jq -r '.continuation // empty' "$SAFE_SUMMARY")" >> "$GITHUB_OUTPUT"
+      - name: Continue from saved queue only
+        if: success() && (steps.live.outputs.next == 'collect' || steps.live.outputs.next == 'publish')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEXT_MODE: ${{ steps.live.outputs.next }}
+        run: gh workflow run music.yml --repo "$GITHUB_REPOSITORY" --ref main -f mode="$NEXT_MODE"
   transfer:
     concurrency:
       group: music-router
       cancel-in-progress: false
     # Daily collection and publication; preserve emergency pause.
     # ROUTER_PAUSED=true remains the emergency stop for all trigger types.
-    if: github.ref == 'refs/heads/main' && vars.PUBLIC_RUNNER_ENABLED == 'true' && vars.ROUTER_PAUSED != 'true' && vars.MUSIC_TRANSFER_PAUSED != 'true'
+    if: github.event_name == 'workflow_dispatch' && contains(fromJSON('["archive","recover","preflight","reconcile","finalize"]'), inputs.mode) && github.ref == 'refs/heads/main' && vars.PUBLIC_RUNNER_ENABLED == 'true' && vars.ROUTER_PAUSED != 'true' && vars.MUSIC_TRANSFER_PAUSED != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
       FORUM_COMPACT_ROUTING: 'true'
       ROUTER_STATE_DIR: ${{ github.workspace }}/progress/data
       EVENT_NAME: ${{ github.event_name }}
-      RUN_MODE: ${{ inputs.mode || (github.event_name == 'push' && 'collect') || (github.event_name == 'schedule' && github.event.schedule == '17,37,53 7 * * *' && 'collect') || (github.event_name == 'schedule' && 'publish') || 'verify' }}
+      RUN_MODE: ${{ inputs.mode }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -239,11 +324,6 @@ jobs:
             git commit -m 'Save transfer progress'
             git push origin HEAD:router-state
           fi
-      - name: Recover missed collection with an immediate bounded publish
-        if: success() && github.event_name == 'push' && env.RUN_MODE == 'collect' && steps.transfer.outcome == 'success'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow run music.yml --repo volkovitskiyartem-lab/void-vibe-actions --ref main -f mode=publish
       - name: Continue archive after saved progress
         if: success() && steps.transfer.outcome == 'success' && (env.RUN_MODE == 'archive' || env.RUN_MODE == 'reconcile' || (env.RUN_MODE == 'preflight' && github.event_name == 'push' && steps.control.outputs.auto_review == 'true'))
         working-directory: app
