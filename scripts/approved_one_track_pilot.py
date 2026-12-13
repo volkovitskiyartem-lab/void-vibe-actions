@@ -73,7 +73,22 @@ def window_limit(count, published_today, window, daily):
             "window or daily limit")
 
 
-async def catch_up(client, target, db, router, archive, receipts):
+def reconcile_verified_key(db, expected, observed):
+    """Keep a receipt's filename key only for independently observed, identical media."""
+    audio, media, track = expected
+    require(observed == expected and media and track, "verified media changed or missing")
+    row = db.execute("SELECT media_key,track_key FROM target_audio WHERE message_id=?",
+                     (audio,)).fetchone()
+    require(row and row[0] == media and row[1] in ("", track), "target key conflict")
+    if row[1] == "":
+        cur = db.execute("UPDATE target_audio SET track_key=? "
+                         "WHERE message_id=? AND media_key=? AND track_key=''",
+                         (track, audio, media))
+        require(cur.rowcount == 1, "target key not retained")
+        db.commit()
+
+
+async def catch_up(client, target, db, router, archive, receipts, delivered=None):
     """Read through the captured forum head, including any posts before our last audio."""
     from paused_target_dedupe_refresh import (
         HistoryOnly, cooldown, meta, snapshot, prefix_signature, protected_signature,
@@ -85,7 +100,9 @@ async def catch_up(client, target, db, router, archive, receipts):
     require(type(cursor) is int and 0 < cursor <= last and not cooldown(db), "target cursor")
     ahead = db.execute("SELECT message_id, media_key, track_key FROM target_audio "
                        "WHERE message_id>? LIMIT 2", (cursor,)).fetchall()
-    expected = None
+    expected = delivered
+    if delivered is not None:
+        require(not ahead and cursor < delivered[0] <= last, "unexpected delivery position")
     if ahead:
         # The accepted single-track pilot wrote its own verified audio ahead of the scan.
         require(len(ahead) == 1 and ahead[0][0] <= last, "unexplained target entries")
@@ -104,10 +121,24 @@ async def catch_up(client, target, db, router, archive, receipts):
         expected = ahead[0]
     prefix = prefix_signature(db, cursor)
     protected = protected_signature(db)
+    class CheckedHistory(HistoryOnly):
+        observed = None
+
+        async def iter_messages(self, *args, **kwargs):
+            async for msg in super().iter_messages(*args, **kwargs):
+                if expected and msg.id == expected[0]:
+                    require(router.is_audio_message(msg), "missing verified audio")
+                    artist, title, duration = router.audio_metadata(msg)
+                    key = router.track_identity_key(artist, title, router.document_filename(msg), duration)
+                    self.observed = (msg.id, router.make_media_key(msg), key)
+                yield msg
+
     if last > cursor:
-        history = HistoryOnly(client, target, last)
+        history = CheckedHistory(client, target, last)
         require(await archive.refresh_target(history, db, target, router, limit=300, budget=60),
                 "target delta incomplete")
+        if expected:
+            reconcile_verified_key(db, expected, history.observed)
     require(meta(db, "target_refresh_cursor") == last, "target gap")
     result = snapshot(db)
     require(result["protected"] == protected
@@ -428,7 +459,8 @@ async def run():
                     "receipt mismatch")
             phase = "index_delivered_pair"
             async with asyncio.timeout(90):
-                await catch_up(client, target, db, router, archive_queue, receipts)
+                await catch_up(client, target, db, router, archive_queue, receipts,
+                               delivered=(audio_id, media, track))
             require(db.execute("SELECT message_id,media_key,track_key FROM target_audio "
                                "WHERE media_key=? OR track_key=?", (media, track)).fetchall()
                     == [(audio_id, media, track)], "audio index mismatch")
