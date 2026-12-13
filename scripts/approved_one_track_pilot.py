@@ -1,0 +1,269 @@
+"""One authorized track using the existing router; no cursor advancement."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import sqlite3
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+STATE_REF = "ddae4746bf5b5ba7aeac85083f4fcda1aec1732a"
+REPORT_REF = "30992cf18c3d585b0075358fd817e54ede8a63ca"
+REPORT_HASH = "9794e294042061e417865c205519d94d8dbcc579a3df267a37cbf7e710859177"
+SCOPE_HASH = "62e05c70229bed5accdc21afd3266fbd7cf98f4204a4d9dda4107e4b071c0ab9"
+TOPIC_KEY = "melodic_techno"
+SOURCE, TOPIC_ID = None, None
+phase = "guards"
+sent_requests = 0
+
+def require(ok, reason):
+    if not ok:
+        raise RuntimeError(reason)
+
+def digest(data):
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True,
+                                      separators=(",", ":")).encode()).hexdigest()
+
+def read_scope(path):
+    raw = path.read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == REPORT_HASH, "report hash")
+    report = json.loads(raw)
+    require(len(report["sources"]) == 3 and not report.get("blocked")
+            and all(s["complete_to_captured_latest"] for s in report["sources"]), "report incomplete")
+    global SOURCE, TOPIC_ID
+    source = report["sources"][1]
+    SOURCE = source["source"]
+    TOPIC_ID = json.loads(Path("FORUM_COMPACT_ROUTING.json").read_text())["root_topic_ids"]["MELODIC / PROGRESSIVE"]
+    items = sorted((i for i in source["items"] if i["status"] == "candidate"
+                    and i["topic_key"] == TOPIC_KEY and i["topic_id"] == TOPIC_ID
+                    and i.get("artist") and i.get("title")
+                    and 0 < (i.get("duration_seconds") or 0) < 1200),
+                   key=lambda i: i["source_message_id"])[:10]
+    scope = {"schema": 1, "source": SOURCE, "topic_key": TOPIC_KEY, "topic_id": TOPIC_ID,
+             "max_tracks": 1, "candidates": items, "state": STATE_REF,
+             "report_ref": REPORT_REF, "report_sha256": REPORT_HASH}
+    require(len(items) == 10 and digest(scope) == SCOPE_HASH, "scope changed")
+    return items
+
+class StateMirror:
+    def __init__(self, root):
+        self.root = root
+        self.expected = STATE_REF
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.root), *args],
+                              check=True, text=True, capture_output=True,
+                              timeout=30).stdout.strip()
+
+    def check(self):
+        require(self.git("branch", "--show-current") == "router-state", "branch")
+        require(self.git("rev-parse", "HEAD") == self.expected, "local state drift")
+        require(self.git("ls-remote", "origin", "refs/heads/router-state").split()[0]
+                == self.expected, "remote state drift")
+
+    def save(self, *files):
+        self.check()
+        self.git("add", "-f", "--", *files)
+        changes = self.git("diff", "--cached", "--name-only").splitlines()
+        require(set(changes).issubset(set(files)), "unexpected staged change")
+        if not changes:
+            return
+        self.git("commit", "-qm", "Checkpoint approved single-track pilot")
+        new = self.git("rev-parse", "HEAD")
+        self.git("push", "--quiet", "origin", "HEAD:refs/heads/router-state")
+        self.expected = new
+        self.check()
+
+async def run():
+    global phase, sent_requests
+    require(os.environ.get("PILOT_APPROVAL") == SCOPE_HASH, "approval")
+    require(os.environ.get("MUSIC_TRANSFER_PAUSED") == "true"
+            and os.environ.get("FORUM_MASS_ENABLED") == "false"
+            and os.environ.get("ROUTER_PAUSED", "").lower() != "true", "pause")
+    state = Path(os.environ["ROUTER_STATE_DIR"]).resolve()
+    mirror = StateMirror(state.parent)
+    mirror.check()
+    items = read_scope(Path(os.environ["PILOT_REPORT"]))
+    markers = ("IN_PROGRESS", "MAINTENANCE_IN_PROGRESS.json", "PAIRING_IN_PROGRESS.json",
+               "AUDIO_RESTORE_IN_PROGRESS.json", "CAPTION_CLEANUP_IN_PROGRESS.json")
+    require(not any((state / m).exists() for m in markers), "interrupted job")
+    marker = state / "IN_PROGRESS"
+    require(not any((state / ("router.sqlite3" + s)).exists()
+                    for s in ("-wal", "-shm", "-journal")), "database sidecar")
+    receipts = json.loads((state / "import_receipts.json").read_text())["items"]
+    require(all(v.get("phase") == "verified" for v in receipts.values()), "pending receipt")
+
+    from telethon import TelegramClient, types, functions
+    from telethon.sessions import StringSession
+    from telethon.errors import FloodWaitError
+    from telegram_safe_migration import connection_settings
+    from telegram_guard import main as telegram_guard
+    from forum_topic_policy import load_policy
+    from import_receipts import Receipts, atomic_json
+    import music_router as router
+    import archive_queue
+    import drip_queue
+    from source_incremental_audit import stamp
+
+    logging.disable(logging.CRITICAL)
+    telegram_guard()
+    require(router.compact_enabled() and TOPIC_ID in load_policy()["root_topic_ids"].values(), "routing")
+    require(json.loads((router.BASE_DIR / "ARCHIVE_CONTROL.json").read_text()).get("paused") is False,
+            "archive pause")
+    chat_id = json.loads((state / "forum-legacy-audit-checkpoint.json").read_text())["chat_id"]
+
+    class BoundedClient(TelegramClient):
+        async def _call(self, sender, request, *args, **kwargs):
+            global sent_requests
+            requests = request if isinstance(request, (tuple, list)) else [request]
+            for req in requests:
+                if isinstance(req, functions.messages.SendMediaRequest):
+                    require(marker.exists() and sent_requests < 2, "send cap")
+                    sent_requests += 1
+            try:
+                return await super()._call(sender, request, *args, **kwargs)
+            except FloodWaitError:
+                raise RuntimeError("FloodWait; stop without retry") from None
+
+    class DurableReceipts(Receipts):
+        def save(self, key, **values):
+            result = super().save(key, **values)
+            mirror.save("data/import_receipts.json")
+            return result
+
+    router.Receipts = DurableReceipts
+    session, api_id, api_hash = connection_settings()
+    client = BoundedClient(StringSession(session), api_id, api_hash,
+                           request_retries=0, connection_retries=0, auto_reconnect=False,
+                           flood_sleep_threshold=0, timeout=10, receive_updates=False)
+    db = sqlite3.connect(state / "router.sqlite3")
+    try:
+        db.execute("PRAGMA synchronous=FULL")
+        require(db.execute("PRAGMA integrity_check").fetchone()[0] == "ok", "database")
+        cursors = db.execute("SELECT * FROM import_cursors ORDER BY source").fetchall()
+        require(archive_queue.get_meta(db, "active", False) is False, "archive active")
+        phase = "preflight"
+        async with asyncio.timeout(210):
+            await client.connect()
+            require(await client.is_user_authorized(), "authorization")
+            target = await client.get_entity(router.TARGET)
+            require(isinstance(target, types.Channel) and target.forum and target.id == chat_id,
+                    "target identity")
+            source = await client.get_entity(SOURCE)
+            require(isinstance(source, types.Channel) and
+                    (getattr(source, "username", "") or "").casefold() == SOURCE.casefold()
+                    and source.id != target.id and not getattr(source, "noforwards", False),
+                    "source identity or forwarding restriction")
+            topics = await router.get_topic_map(client, target)
+            require(router.publish_topic_id(topics, TOPIC_KEY) == TOPIC_ID, "target route")
+            head = await client.get_messages(target, limit=1)
+            require(bool(head), "target head")
+            require(await archive_queue.refresh_target(client, db, target, router, limit=5000,
+                                                       budget=120), "target dedupe incomplete")
+            require(archive_queue.get_meta(db, "target_refresh_cursor", 0) >= head[0].id,
+                    "target index below head")
+            selected = None
+            for item in items:
+                mid = item["source_message_id"]
+                if any(db.execute(q, (SOURCE, mid)).fetchone() for q in (
+                    "SELECT 1 FROM processed WHERE source=? AND source_message_id=?",
+                    "SELECT 1 FROM drip_queue WHERE source=? AND message_id=?",
+                    "SELECT 1 FROM archive_queue WHERE source=? AND message_id=?")):
+                    continue
+                if any(v.get("source") == SOURCE and v.get("message_id") == mid
+                       for v in receipts.values()):
+                    continue
+                rows = await drip_queue.neighborhood(client, source, mid, router.msg_to_row)
+                idx = next((j for j, row in enumerate(rows) if row["id"] == mid), None)
+                if idx is None:
+                    continue
+                row = rows[idx]
+                msg = row["message"]
+                if not router.is_audio_message(msg) or getattr(msg, "noforwards", False):
+                    continue
+                if getattr(getattr(msg, "peer_id", None), "channel_id", None) != source.id:
+                    continue
+                if stamp(msg)["date_msk"] != item["source_date"] or any(
+                    row.get(k) != item.get(v) for k, v in (
+                        ("artist", "artist"), ("title", "title"), ("filename", "filename"),
+                        ("duration", "duration_seconds"))):
+                    continue
+                performer, title, duration = router.audio_metadata(msg)
+                media = router.make_media_key(msg)
+                track = router.track_identity_key(performer, title, router.document_filename(msg), duration)
+                if not media or not track or router.duplicate_seen(db, media, track):
+                    continue
+                decision, context = router.classify_row(idx, rows)
+                if decision.topic_key != TOPIC_KEY or router.publish_topic_id(topics, decision.topic_key) != TOPIC_ID:
+                    continue
+                cover = router.artwork_for_track(idx, rows, performer, title, router.document_filename(msg), context)
+                if not cover or cover[0].get("artwork_thumbnail") or not router.is_cover_message(cover[0]["message"]):
+                    continue
+                if getattr(cover[0]["message"], "noforwards", False):
+                    continue
+                if db.execute("SELECT 1 FROM release_cards WHERE source=? AND source_message_id=?",
+                              (SOURCE, mid)).fetchone():
+                    continue
+                selected = (row, idx, rows, decision, context, cover[0], media, track)
+                break
+            require(selected is not None, "no eligible complete pair in approved scope")
+            last = await client.get_messages(target, limit=1)
+            require(last and last[0].id <= archive_queue.get_meta(db, "target_refresh_cursor", 0),
+                    "target drift")
+        row, idx, rows, decision, context, cover, media, track = selected
+        mid = row["id"]
+        prepared = {"cover_source_id": cover["id"], "caption": router.presentation_caption(row, context)}
+        require(prepared["caption"].strip(), "empty presentation")
+        mirror.check()
+        phase = "durable_intent"
+        atomic_json(marker, {"schema":1, "scope":SCOPE_HASH, "source":SOURCE,
+                            "source_id":source.id, "message_id":mid, "target_id":target.id,
+                            "topic_id":TOPIC_ID, "cover_id":cover["id"], "media_key":media,
+                            "track_key":track, "started":datetime.now(timezone.utc).isoformat()})
+        mirror.save("data/IN_PROGRESS")
+        phase = "single_track"
+        async with asyncio.timeout(120):
+            audio_id, card_id = await router.publish_track(client, db, SOURCE, row, idx, rows,
+                    target, TOPIC_ID, decision, context, False, prepared)
+        require(type(audio_id) is int and type(card_id) is int and sent_requests == 2,
+                "pair or send count")
+        phase = "readback"
+        async with asyncio.timeout(30):
+            await router.check_imported_audio(client, target, TOPIC_ID, audio_id, media, "", card_id)
+        router.record(db, SOURCE, mid, media, track, TOPIC_KEY, "sent",
+                      "approved_single_track_pilot", audio_id)
+        db.execute("INSERT OR REPLACE INTO target_audio VALUES (?,?,?)", (audio_id, media, track))
+        db.execute("INSERT INTO drip_queue(source,message_id,source_date,status,target_message_id,updated_at)"
+                   " VALUES (?,?,?,'sent',?,?)", (SOURCE, mid, row["message"].date.astimezone(timezone.utc).isoformat(),
+                                                audio_id, datetime.now(timezone.utc).isoformat()))
+        db.commit()
+        require(db.execute("SELECT * FROM import_cursors ORDER BY source").fetchall() == cursors,
+                "source cursor changed")
+        require(db.execute("PRAGMA integrity_check").fetchone()[0] == "ok", "final database")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db.close()
+        db = None
+        phase = "commit_verified_state"
+        marker.unlink()
+        mirror.save("data/router.sqlite3", "data/import_receipts.json", "data/IN_PROGRESS")
+        phase = "verified"
+    finally:
+        if db is not None:
+            db.close()
+        await client.disconnect()
+
+if __name__ == "__main__":
+    output = Path(os.environ["PILOT_SUMMARY"])
+    try:
+        asyncio.run(run())
+    except BaseException as exc:
+        output.write_text(json.dumps({"status":"STOP", "phase":phase,
+                                      "error_type":type(exc).__name__,
+                                      "media_requests":sent_requests}))
+        raise SystemExit(1) from None
+    output.write_text(json.dumps({"status":"VERIFIED", "tracks":1, "media_requests":sent_requests,
+                                  "source_cursors_advanced":0}))
