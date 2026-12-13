@@ -58,7 +58,7 @@ jobs:
           git config user.name 'music-router'
           git config user.email 'music-router@users.noreply.github.com'
           git fetch --depth=1 origin refs/heads/router-state:refs/remotes/origin/router-state
-          test "$(git rev-parse origin/router-state)" = ddae4746bf5b5ba7aeac85083f4fcda1aec1732a
+          test "$(git rev-parse origin/router-state)" = ffb60c2561614dab55f4cb88e987731ce6597b70
           git worktree add ../progress -B router-state origin/router-state
           git fetch --depth=1 origin 30992cf18c3d585b0075358fd817e54ede8a63ca
           git worktree add --detach ../report 30992cf18c3d585b0075358fd817e54ede8a63ca
