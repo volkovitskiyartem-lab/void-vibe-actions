@@ -13,6 +13,15 @@ from approved_one_track_pilot import (
 )
 
 
+# Release the single writer regularly so source ingestion cannot starve.
+# This is a time slice, never a per-window/day track quota.
+PUBLISH_SLICE_SECONDS = 12 * 60
+
+
+class FloodPause(PilotBlocked):
+    """Telegram cooldown has been durably saved; never retry inline."""
+
+
 def admission(env):
     mode = env["RUN_MODE"]
     require(mode in ("verify", "collect", "import", "publish"), "invalid mode")
@@ -45,8 +54,10 @@ def next_mode(mode, stats):
         return "collect"
     pending = stats.get("queue_counts", {}).get("pending", 0)
     if pending and not stats.get("publication_priority_paused"):
-        if mode in ("collect", "import") or (mode == "publish" and stats.get("attempted", 0)):
+        if mode in ("collect", "import"):
             return "publish"
+        if mode == "publish" and stats.get("attempted", 0):
+            return "collect"
     return ""
 
 
@@ -63,6 +74,24 @@ def sync_db(db):
 
 def cursors(db):
     return dict(db.execute("SELECT source,last_scanned_id FROM import_cursors"))
+
+
+def defer_clean_floodwait(mode, state, db, initial, active, sent, summary, mirror):
+    # A cooldown is not evidence of successful delivery. Never clear an intent,
+    # accept an incomplete receipt, or continue an ambiguous operation.
+    require(not active and sent == 0 and not list(state.glob("*IN_PROGRESS*")),
+            "floodwait during unresolved pair")
+    records(state)
+    updated = cursors(db)
+    require(set(updated) == set(initial)
+            and all(updated[s] >= initial[s] for s in initial), "cursor rollback")
+    if mode == "publish":
+        require(updated == initial, "source drift")
+    row = db.execute("SELECT value FROM drip_meta WHERE key='telegram_resume_at'").fetchone()
+    require(row and int(row[0]) == summary.get("resume_at"), "missing durable cooldown")
+    mirror.check()
+    pending = db.execute("SELECT COUNT(*) FROM drip_queue WHERE status='pending'").fetchone()[0]
+    summary.update(phase="cooldown", deferred="floodwait", pending=pending, continuation="")
 
 
 async def run(mode, state, summary):
@@ -93,7 +122,7 @@ async def run(mode, state, summary):
     target_id = json.loads((state / "forum-legacy-audit-checkpoint.json").read_bytes())["chat_id"]
     mirror = StateMirror(state.parent, os.environ["START_STATE"])
     mirror.check()
-    deadline = time.monotonic() + 65 * 60
+    deadline = time.monotonic() + PUBLISH_SLICE_SECONDS
     with closing(sqlite3.connect(state / "router.sqlite3")) as db:
         db.execute("PRAGMA synchronous=FULL")
         require(db.execute("PRAGMA integrity_check").fetchone() == ("ok",), "database integrity")
@@ -107,7 +136,9 @@ async def run(mode, state, summary):
         drip_queue.initialize(db)
         cooldown = db.execute("SELECT value FROM drip_meta WHERE key='telegram_resume_at'").fetchone()
         if cooldown and float(cooldown[0]) > time.time():
-            summary.update(phase="cooldown", resume_at=int(cooldown[0]))
+            summary.update(phase="cooldown", deferred="floodwait", resume_at=int(cooldown[0]),
+                           pending=db.execute("SELECT COUNT(*) FROM drip_queue WHERE status='pending'").fetchone()[0],
+                           continuation="")
             return
         entities = {}
         active = {}
@@ -136,7 +167,7 @@ async def run(mode, state, summary):
                     db.execute("INSERT OR REPLACE INTO drip_meta VALUES ('telegram_resume_at',?)", (str(resume),))
                     sync_db(db)
                     mirror.save("data/router.sqlite3")
-                    raise PilotBlocked("floodwait") from None
+                    raise FloodPause("floodwait") from None
 
         class MirroredReceipts(Receipts):
             def save(self, key, **values):
@@ -277,6 +308,8 @@ async def run(mode, state, summary):
             summary.update(phase="saved", pending=stats["queue_counts"].get("pending", 0),
                            review=stats.get("reviewed", 0), unavailable=stats.get("unavailable", 0),
                            duplicates=stats.get("duplicates", 0), continuation=next_mode(mode, stats))
+        except FloodPause:
+            defer_clean_floodwait(mode, state, db, initial, active, sent, summary, mirror)
         finally:
             await client.disconnect()
 
@@ -291,6 +324,6 @@ if __name__ == "__main__":
         report.update(status="STOP", error_type=type(exc).__name__)
         raise SystemExit(1) from None
     else:
-        report["status"] = "OK"
+        report["status"] = "DEFERRED" if report.get("phase") == "cooldown" else "OK"
     finally:
         Path(os.environ["SAFE_SUMMARY"]).write_text(json.dumps(report))

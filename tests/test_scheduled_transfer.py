@@ -1,6 +1,10 @@
 """Offline contract for the regular queue. No Telegram imports."""
+import json
+import sqlite3
 import sys
+import tempfile
 import unittest
+from unittest.mock import Mock
 from pathlib import Path
 import yaml
 
@@ -39,15 +43,56 @@ class QueueGate(unittest.TestCase):
         pending = dict(queue_counts={"pending":72})
         self.assertEqual(queue.next_mode("collect", dict(pending, progress=True, limit_reached=1)), "collect")
         self.assertEqual(queue.next_mode("collect", dict(pending, progress=False, limit_reached=1)), "publish")
-        self.assertEqual(queue.next_mode("publish", dict(pending, attempted=65)), "publish")
+        self.assertEqual(queue.next_mode("publish", dict(pending, attempted=65)), "collect")
+        self.assertEqual(queue.PUBLISH_SLICE_SECONDS, 12 * 60)
         self.assertEqual(queue.next_mode("publish", dict(pending, attempted=0)), "")
         self.assertEqual(queue.next_mode("publish", dict(pending, attempted=1, publication_priority_paused=True)), "")
         self.assertEqual(queue.next_mode("publish", dict(queue_counts={"pending":0}, attempted=99)), "")
         self.assertEqual(queue.next_mode("verify", pending), "")
 
+    def test_floodwait_only_defers_clean_durable_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / "import_receipts.json").write_text(json.dumps({"items":{"a":{"phase":"verified"}}}))
+            db = sqlite3.connect(":memory:")
+            self.addCleanup(db.close)
+            db.executescript("""
+                CREATE TABLE import_cursors(source TEXT,last_scanned_id INTEGER);
+                INSERT INTO import_cursors VALUES ('a',100);
+                CREATE TABLE drip_meta(key TEXT,value TEXT);
+                INSERT INTO drip_meta VALUES ('telegram_resume_at','123456');
+                CREATE TABLE drip_queue(status TEXT);
+                INSERT INTO drip_queue VALUES ('pending');
+            """)
+            mirror = Mock()
+            initial = {"a":100}
+            summary = {"resume_at":123456,"verified":26}
+            queue.defer_clean_floodwait("publish",state,db,initial,{},0,summary,mirror)
+            self.assertEqual(summary,{"resume_at":123456,"verified":26,"phase":"cooldown",
+                                      "deferred":"floodwait","pending":1,"continuation":""})
+            mirror.check.assert_called_once()
+            for active,sent in (({"key":"a"},0),({},1)):
+                with self.assertRaises(queue.PilotBlocked):
+                    queue.defer_clean_floodwait("publish",state,db,initial,active,sent,summary,mirror)
+            (state/"IN_PROGRESS").touch()
+            with self.assertRaises(queue.PilotBlocked):
+                queue.defer_clean_floodwait("publish",state,db,initial,{},0,summary,mirror)
+            (state/"IN_PROGRESS").unlink()
+            (state/"import_receipts.json").write_text(json.dumps({"items":{"a":{"phase":"intent"}}}))
+            with self.assertRaises(queue.PilotBlocked):
+                queue.defer_clean_floodwait("publish",state,db,initial,{},0,summary,mirror)
+            (state/"import_receipts.json").write_text(json.dumps({"items":{"a":{"phase":"verified"}}}))
+            db.execute("UPDATE import_cursors SET last_scanned_id=101")
+            with self.assertRaises(queue.PilotBlocked):
+                queue.defer_clean_floodwait("publish",state,db,initial,{},0,summary,mirror)
+            queue.defer_clean_floodwait("collect",state,db,initial,{},0,summary,mirror)
+            with self.assertRaises(queue.PilotBlocked):
+                queue.defer_clean_floodwait("collect",state,db,initial,{},0,{"resume_at":0},mirror)
+
     def test_no_push_publication_or_unbounded_archive(self):
         doc = yaml.load((ROOT/".github/workflows/music.yml").read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(set(doc["on"]), {"workflow_dispatch","schedule"})
+        self.assertEqual(doc["on"]["schedule"], [{"cron":"2,17,32,47 * * * *"}])
         self.assertEqual(doc["concurrency"], {"group":"void-vibe-music-transfer","cancel-in-progress":"false"})
         self.assertIn("github.event_name == 'workflow_dispatch'",doc["jobs"]["transfer"]["if"])
         job=doc["jobs"]["queue"]
