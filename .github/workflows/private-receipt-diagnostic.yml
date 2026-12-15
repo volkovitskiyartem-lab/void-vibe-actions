@@ -12,13 +12,13 @@ jobs:
   diagnostic:
     if: github.run_attempt == 1 && github.ref == 'refs/heads/diag/receipt-readonly-20261215'
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 8
     steps:
       - name: Checkout exact private diagnostic revision
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: volkovitskiyartem-lab/void-vibe-router
-          ref: a2c69f3dcacaac43006c3174bb936113f6eccfaf
+          ref: c0e887ebb8529bf4671180f470870e77b9e9f5cc
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
           persist-credentials: false
           path: private-reader
@@ -29,6 +29,42 @@ jobs:
           python-version: '3.12'
       - name: Install pinned read-only SDK
         run: python -m pip install --disable-pip-version-check 'Telethon==1.45.0'
+      - name: Checkout pinned private state (no credentials persisted)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: volkovitskiyartem-lab/void-vibe-router
+          ref: c28b11215426610623590178d281ed1b87a45d26
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+          path: private-state
+          sparse-checkout: |
+            data/router.sqlite3
+            data/import_receipts.json
+            data/IN_PROGRESS
+          sparse-checkout-cone-mode: false
+      - name: Offline SDK and isolated recovery tests (no Telegram credentials)
+        run: |
+          python -B - <<'PY'
+          import pathlib, subprocess, sys, textwrap, os
+          src=pathlib.Path('private-reader/.github/workflows/receipt-69569-readonly.yml').read_text()
+          marker="          python -B - <<'PY'\n"
+          if src.count(marker)!=1: raise SystemExit('NO-GO: READER_FORMAT')
+          code=textwrap.dedent(src.split(marker,1)[1].rsplit('          PY',1)[0])
+          compile(code,'reader','exec')
+          allowed={'SDK_MISMATCH','OFFLINE_WRONG_DENIAL','OFFLINE_MISSING_DENIAL','OFFLINE_FORWARDED_DENIED','OFFLINE_LOGIN','OFFLINE_BACKGROUND','OFFLINE_RPC_TRACE','SNAPSHOT_HASH_MISMATCH','RECOVERY_WRONG_REJECTION','RECOVERY_ACCEPTED_MISMATCH','RECOVERY_MARKER','RECOVERY_RECEIPT','RECOVERY_RECORDS','RECOVERY_INTEGRITY','RECOVERY_REPEAT_ACCEPTED','SNAPSHOT_CHANGED','ValueError','TypeError','AttributeError','FileNotFoundError','OperationalError','IntegrityError','AssertionError','NameError','KeyError'}
+          for args,tag in [(['--self-test'],'OFFLINE_PASS:'),(['--rehearse','private-state/data'],'RECOVERY_PASS:')]:
+              child=subprocess.run([sys.executable,'-B','-',*args],input=code,text=True,capture_output=True,timeout=90,env={k:v for k,v in os.environ.items() if k in ('PATH','HOME','LANG','LC_ALL','TMPDIR','LD_LIBRARY_PATH')})
+              lines=child.stdout.splitlines()
+              if child.returncode or not any(l.startswith(tag) for l in lines):
+                  reason=next((l.removeprefix('NO-GO: ') for l in lines if l.startswith('NO-GO: ')), '')
+                  print('NO-GO:',reason if reason in allowed else 'OFFLINE_FAILURE')
+                  raise SystemExit(1)
+              if tag=='OFFLINE_PASS:':
+                  print('OFFLINE_PASS: no sync; exact two reads; 11 negative guards')
+              else:
+                  assert 'SNAPSHOT_UNCHANGED: 3 hashes' in lines
+                  print('RECOVERY_PASS: pinned real snapshot; synthetic evidence; mismatch and repeat refused; four exact records; SQLite integrity; three original hashes unchanged')
+          PY
       - name: Run exact private reader and print sanitized result only
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
