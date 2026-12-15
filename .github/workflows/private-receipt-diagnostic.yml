@@ -1,4 +1,4 @@
-name: VOID VIBE one-time private receipt diagnostic
+name: VOID VIBE one-time authorized receipt adoption
 on:
   push:
     branches: [diag/receipt-readonly-20261215]
@@ -6,19 +6,22 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: one-time-private-receipt-diagnostic
+  group: void-vibe-music-transfer
   cancel-in-progress: false
 jobs:
   diagnostic:
     if: github.run_attempt == 1 && github.ref == 'refs/heads/diag/receipt-readonly-20261215'
+    concurrency:
+      group: music-router
+      cancel-in-progress: false
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
       - name: Checkout exact private diagnostic revision
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: volkovitskiyartem-lab/void-vibe-router
-          ref: c0e887ebb8529bf4671180f470870e77b9e9f5cc
+          ref: 3c3197e3352b5ba1101e61b0c77d90b75a8cddd5
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
           persist-credentials: false
           path: private-reader
@@ -41,6 +44,7 @@ jobs:
             data/router.sqlite3
             data/import_receipts.json
             data/IN_PROGRESS
+            data/forum-legacy-audit-checkpoint.json
           sparse-checkout-cone-mode: false
       - name: Offline SDK and isolated recovery tests (no Telegram credentials)
         run: |
@@ -52,7 +56,7 @@ jobs:
           code=textwrap.dedent(src.split(marker,1)[1].rsplit('          PY',1)[0])
           compile(code,'reader','exec')
           allowed={'SDK_MISMATCH','OFFLINE_WRONG_DENIAL','OFFLINE_MISSING_DENIAL','OFFLINE_FORWARDED_DENIED','OFFLINE_LOGIN','OFFLINE_BACKGROUND','OFFLINE_RPC_TRACE','SNAPSHOT_HASH_MISMATCH','RECOVERY_WRONG_REJECTION','RECOVERY_ACCEPTED_MISMATCH','RECOVERY_MARKER','RECOVERY_RECEIPT','RECOVERY_RECORDS','RECOVERY_INTEGRITY','RECOVERY_REPEAT_ACCEPTED','SNAPSHOT_CHANGED','ValueError','TypeError','AttributeError','FileNotFoundError','OperationalError','IntegrityError','AssertionError','NameError','KeyError'}
-          for args,tag in [(['--self-test'],'OFFLINE_PASS:'),(['--rehearse','private-state/data'],'RECOVERY_PASS:')]:
+          for args,tag in [(['--self-test'],'OFFLINE_PASS:'),(['--diff-test','private-state/data'],'DIFF_TEST_PASS:')]:
               child=subprocess.run([sys.executable,'-B','-',*args],input=code,text=True,capture_output=True,timeout=90,env={k:v for k,v in os.environ.items() if k in ('PATH','HOME','LANG','LC_ALL','TMPDIR','LD_LIBRARY_PATH')})
               lines=child.stdout.splitlines()
               if child.returncode or not any(l.startswith(tag) for l in lines):
@@ -62,9 +66,22 @@ jobs:
               if tag=='OFFLINE_PASS:':
                   print('OFFLINE_PASS: no sync; exact two reads; 11 negative guards')
               else:
-                  assert 'SNAPSHOT_UNCHANGED: 3 hashes' in lines
-                  print('RECOVERY_PASS: pinned real snapshot; synthetic evidence; mismatch and repeat refused; four exact records; SQLite integrity; three original hashes unchanged')
+                  assert any(l.startswith('DIFF_PASS:') for l in lines)
+                  print('DIFF_TEST_PASS: pinned snapshot; cursor and ledger; wrong media and historical peer refused; repeat refused; originals unchanged')
           PY
+      - name: Read-only lease and exclusive state preflight
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd private-state
+          gh auth setup-git >/dev/null 2>&1
+          test "$(git rev-parse HEAD)" = c28b11215426610623590178d281ed1b87a45d26
+          test "$(git ls-remote origin refs/heads/router-state | cut -f1)" = c28b11215426610623590178d281ed1b87a45d26
+          test -z "$(git status --porcelain)"
+          test "$(git ls-tree -r --name-only HEAD | grep 'IN_PROGRESS')" = 'data/IN_PROGRESS'
+          echo 'LEASE_PASS: unchanged state and one unresolved marker'
       - name: Run exact private reader and print sanitized result only
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
@@ -72,17 +89,17 @@ jobs:
           TG_SESSION: ${{ secrets.TG_SESSION }}
         run: |
           python -B - <<'PY'
-          import json, pathlib, subprocess, sys, textwrap
+          import json, pathlib, subprocess, sys, textwrap, os
           src=pathlib.Path('private-reader/.github/workflows/receipt-69569-readonly.yml').read_text()
           marker="          python -B - <<'PY'\n"
           if src.count(marker)!=1:
               raise SystemExit('NO-GO: READER_FORMAT')
           code=textwrap.dedent(src.split(marker,1)[1].rsplit('          PY',1)[0])
           try:
-              child=subprocess.run([sys.executable,'-B','-'],input=code,text=True,capture_output=True,timeout=100,check=False)
+              child=subprocess.run([sys.executable,'-B','-','--live','private-state/data'],input=code,text=True,capture_output=True,timeout=100,check=False)
           except subprocess.TimeoutExpired:
               raise SystemExit('NO-GO: TIMEOUT') from None
-          allowed={'AUTH_UNAVAILABLE','NO_EXISTING_AUTH','SDK_MISMATCH','BATCH_RPC_DENIED','RESOLVE_SCOPE','READ_SCOPE','REPEATED_READ','USER_SCOPE','RPC_DENIED','NOT_CHANNEL','PEER_MISMATCH','PEER_COLLISION','MISSING_MESSAGE','ID_MISMATCH','MESSAGE_PEER_MISMATCH','MEDIA_TYPE','TOPIC_MISMATCH','PAIR_MISMATCH','DOCUMENT_MISMATCH','MEDIA_KEY_MISMATCH','READ_COUNT','MISSING_DOCUMENT','WRONG_AUDIO_TYPE','FloodWaitError','TimeoutError','AuthKeyUnregisteredError','ConnectionError','AttributeError','ValueError','RPCError'}
+          allowed={'AUTH_UNAVAILABLE','NO_EXISTING_AUTH','SDK_MISMATCH','BATCH_RPC_DENIED','RESOLVE_SCOPE','READ_SCOPE','REPEATED_READ','USER_SCOPE','RPC_DENIED','NOT_CHANNEL','PEER_MISMATCH','PEER_COLLISION','MISSING_MESSAGE','ID_MISMATCH','MESSAGE_PEER_MISMATCH','MEDIA_TYPE','TOPIC_MISMATCH','PAIR_MISMATCH','DOCUMENT_MISMATCH','MEDIA_KEY_MISMATCH','READ_COUNT','MISSING_DOCUMENT','WRONG_AUDIO_TYPE','FloodWaitError','TimeoutError','AuthKeyUnregisteredError','ConnectionError','AttributeError','ValueError','RPCError','HISTORICAL_PEER_MISMATCH','TARGET_NOT_FORUM','PAIR_DATE'}
           if child.returncode:
               lines=child.stdout.splitlines()
               reason=lines[-1].removeprefix('NO-GO: ') if lines else ''
@@ -94,7 +111,57 @@ jobs:
               assert all(r[k] is True for k in ('document_id_equal','receipt_media_key_equal','cover_is_photo'))
               assert r['audio_has_caption'] is False
               assert r['scope']=='exact-ID-no-send'
+              assert r['independent_historical_peer_binding'] is True
           except (ValueError,KeyError,IndexError,AssertionError):
               raise SystemExit('NO-GO: INVALID_EVIDENCE') from None
-          print(json.dumps({'result':'PASS','sdk':r['sdk'],'utc':r['utc'],'exact_message_ids_match':True,'resolved_peers_match':True,'topic_match':True,'reply_match':True,'document_id_equal':True,'receipt_media_key_equal':True,'cover_is_photo':True,'audio_has_caption':False,'read_requests':2,'independent_historical_peer_binding':False}))
+          proof=pathlib.Path(os.environ['RUNNER_TEMP'])/'vv-69569-evidence.json'
+          with os.fdopen(os.open(proof,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'w') as f: json.dump(r,f)
+          print(json.dumps({'result':'PASS','sdk':r['sdk'],'utc':r['utc'],'exact_message_ids_match':True,'resolved_peers_match':True,'topic_match':True,'reply_match':True,'document_id_equal':True,'receipt_media_key_equal':True,'cover_is_photo':True,'audio_has_caption':False,'read_requests':2,'independent_historical_peer_binding':True}))
           PY
+      - name: Stage exact state diff (no Telegram or Git credentials)
+        run: |
+          python -B - <<'PY'
+          import pathlib, subprocess, sys, textwrap, os
+          src=pathlib.Path('private-reader/.github/workflows/receipt-69569-readonly.yml').read_text()
+          marker="          python -B - <<'PY'\n"
+          if src.count(marker)!=1: raise SystemExit('NO-GO: READER_FORMAT')
+          code=textwrap.dedent(src.split(marker,1)[1].rsplit('          PY',1)[0])
+          proof=pathlib.Path(os.environ['RUNNER_TEMP'])/'vv-69569-evidence.json'
+          child=subprocess.run([sys.executable,'-B','-','--apply-stage','private-state/data',str(proof)],input=code,text=True,capture_output=True,timeout=90,env={k:v for k,v in os.environ.items() if k in ('PATH','HOME','LANG','LC_ALL','TMPDIR','LD_LIBRARY_PATH')})
+          lines=child.stdout.splitlines()
+          if child.returncode or not any(l.startswith('DIFF_PASS:') for l in lines):
+              allowed={'STATE_FILES','STATE_HASH_DRIFT','OTHER_OPERATION','HISTORICAL_PEER_MISMATCH','EVIDENCE_MISMATCH','MARKER_MISMATCH','PAIR_DATE','RECEIPT_MISMATCH','RECEIPT_COLLISION','ROW_PRECONDITION','UNRELATED_DB_CHANGE','WAL_BUSY','WAL_REMAINS','PENDING_RECEIPT','MARKER_REMAINS','ValueError','TypeError','OperationalError','IntegrityError','AssertionError','KeyError'}
+              reason=next((l.removeprefix('NO-GO: ') for l in lines if l.startswith('NO-GO: ')), '')
+              print('NO-GO:',reason if reason in allowed else 'STAGE_FAILURE')
+              raise SystemExit(1)
+          print(next(l for l in lines if l.startswith('DIFF_PASS:')))
+          proof.unlink()
+          PY
+      - name: Commit and atomically fast-forward only router-state
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd private-state
+          expected=c28b11215426610623590178d281ed1b87a45d26
+          test "$(git rev-parse HEAD)" = "$expected"
+          test "$(git ls-remote origin refs/heads/router-state | cut -f1)" = "$expected"
+          test ! -e data/IN_PROGRESS
+          test ! -e data/router.sqlite3-wal
+          test ! -e data/router.sqlite3-shm
+          git add -A -- data/router.sqlite3 data/import_receipts.json data/IN_PROGRESS
+          test "$(git diff --cached --name-only | sort | tr '\n' ' ')" = 'data/IN_PROGRESS data/import_receipts.json data/router.sqlite3 '
+          test -z "$(git diff --name-only)"
+          test -z "$(git ls-files --others --exclude-standard)"
+          git -c user.name='music-router' -c user.email='music-router@users.noreply.github.com' commit -qm 'Reconcile verified existing music receipt; no Telegram sends'
+          test "$(git rev-parse HEAD^)" = "$expected"
+          new=$(git rev-parse HEAD)
+          test "$(git ls-remote origin refs/heads/router-state | cut -f1)" = "$expected"
+          if ! git push --quiet origin HEAD:refs/heads/router-state >"$RUNNER_TEMP/vv-state-push.log" 2>&1; then
+            echo 'NO-GO: STATE_PUSH_REJECTED_OR_UNCERTAIN'
+            exit 1
+          fi
+          actual=$(git ls-remote origin refs/heads/router-state | cut -f1)
+          test "$actual" = "$new"
+          echo "PRODUCTION_PASS: state_commit=$new parent=$expected three_files=3 no_telegram_sends=true"
