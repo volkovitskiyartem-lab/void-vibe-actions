@@ -1,0 +1,64 @@
+name: VOID VIBE one-time private receipt diagnostic
+on:
+  push:
+    branches: [diag/receipt-readonly-20261215]
+    paths: ['.github/workflows/private-receipt-diagnostic.yml']
+permissions:
+  contents: read
+concurrency:
+  group: one-time-private-receipt-diagnostic
+  cancel-in-progress: false
+jobs:
+  diagnostic:
+    if: github.run_attempt == 1 && github.ref == 'refs/heads/diag/receipt-readonly-20261215'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Checkout exact private diagnostic revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: volkovitskiyartem-lab/void-vibe-router
+          ref: a2c69f3dcacaac43006c3174bb936113f6eccfaf
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          persist-credentials: false
+          path: private-reader
+          sparse-checkout: .github/workflows/receipt-69569-readonly.yml
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Install pinned read-only SDK
+        run: python -m pip install --disable-pip-version-check 'Telethon==1.45.0'
+      - name: Run exact private reader and print sanitized result only
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+        run: |
+          python -B - <<'PY'
+          import json, pathlib, subprocess, sys, textwrap
+          src=pathlib.Path('private-reader/.github/workflows/receipt-69569-readonly.yml').read_text()
+          marker="          python -B - <<'PY'\n"
+          if src.count(marker)!=1:
+              raise SystemExit('NO-GO: READER_FORMAT')
+          code=textwrap.dedent(src.split(marker,1)[1].rsplit('          PY',1)[0])
+          try:
+              child=subprocess.run([sys.executable,'-B','-'],input=code,text=True,capture_output=True,timeout=100,check=False)
+          except subprocess.TimeoutExpired:
+              raise SystemExit('NO-GO: TIMEOUT') from None
+          allowed={'AUTH_UNAVAILABLE','NO_EXISTING_AUTH','SDK_MISMATCH','BATCH_RPC_DENIED','RESOLVE_SCOPE','READ_SCOPE','REPEATED_READ','USER_SCOPE','RPC_DENIED','NOT_CHANNEL','PEER_MISMATCH','PEER_COLLISION','MISSING_MESSAGE','ID_MISMATCH','MESSAGE_PEER_MISMATCH','MEDIA_TYPE','TOPIC_MISMATCH','PAIR_MISMATCH','DOCUMENT_MISMATCH','MEDIA_KEY_MISMATCH','READ_COUNT','MISSING_DOCUMENT','WRONG_AUDIO_TYPE','FloodWaitError','TimeoutError','AuthKeyUnregisteredError','ConnectionError','AttributeError','ValueError','RPCError'}
+          if child.returncode:
+              lines=child.stdout.splitlines()
+              reason=lines[-1].removeprefix('NO-GO: ') if lines else ''
+              print('NO-GO:',reason if reason in allowed else 'READER_FAILURE')
+              raise SystemExit(1)
+          try:
+              r=json.loads(child.stdout.strip().splitlines()[-1])
+              assert r['result']=='PASS' and r['read_requests']==2
+              assert all(r[k] is True for k in ('document_id_equal','receipt_media_key_equal','cover_is_photo'))
+              assert r['audio_has_caption'] is False
+              assert r['scope']=='exact-ID-no-send'
+          except (ValueError,KeyError,IndexError,AssertionError):
+              raise SystemExit('NO-GO: INVALID_EVIDENCE') from None
+          print(json.dumps({'result':'PASS','sdk':r['sdk'],'utc':r['utc'],'exact_message_ids_match':True,'resolved_peers_match':True,'topic_match':True,'reply_match':True,'document_id_equal':True,'receipt_media_key_equal':True,'cover_is_photo':True,'audio_has_caption':False,'read_requests':2,'independent_historical_peer_binding':False}))
+          PY
