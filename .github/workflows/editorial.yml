@@ -1,0 +1,89 @@
+name: Editorial scheduled publishing
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Validate, explicitly schedule, or verify a private editorial item
+        type: choice
+        default: preview
+        options: [preview, schedule, verify]
+      post_id:
+        description: Approved opaque editorial item key (no article content)
+        type: string
+        required: true
+      confirm_schedule:
+        description: Owner explicitly approves scheduling the selected material
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: void-vibe-editorial-session
+  cancel-in-progress: false
+jobs:
+  editorial:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      vars.PUBLIC_RUNNER_ENABLED == 'true' &&
+      (inputs.mode == 'preview' ||
+      (vars.EDITORIAL_PUBLISH_ENABLED == 'true' &&
+      vars.ROUTER_PAUSED != 'true' && vars.EDITORIAL_PAUSED != 'true' &&
+      (inputs.mode == 'verify' || (inputs.mode == 'schedule' && inputs.confirm_schedule == true))))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout reviewed private source
+        uses: actions/checkout@v4
+        with:
+          repository: volkovitskiyartem-lab/void-vibe-router
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: main
+          path: app
+          persist-credentials: false
+      - name: Checkout independent private editorial state
+        uses: actions/checkout@v4
+        with:
+          repository: volkovitskiyartem-lab/void-vibe-router
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: editorial-state
+          path: progress
+          persist-credentials: ${{ inputs.mode != 'preview' }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install existing dependencies and test offline
+        working-directory: app
+        run: |
+          python -m pip install -r requirements.txt
+          python -m unittest -q test_editorial_publisher
+      - name: Validate without connecting to Telegram
+        if: inputs.mode == 'preview'
+        working-directory: app
+        env:
+          POST_ID: ${{ inputs.post_id }}
+        run: python editorial_publisher.py preview --state ../progress --post-id "$POST_ID"
+      - name: Configure editorial receipt author
+        if: inputs.mode != 'preview'
+        working-directory: progress
+        run: |
+          git config user.name 'void-vibe-editorial'
+          git config user.email 'void-vibe-editorial@users.noreply.github.com'
+      - name: Schedule approved post or verify delivery
+        if: inputs.mode != 'preview'
+        working-directory: app
+        env:
+          POST_ID: ${{ inputs.post_id }}
+          MODE: ${{ inputs.mode }}
+          CONFIRM: ${{ inputs.confirm_schedule }}
+          EDITORIAL_PUBLISH_ENABLED: ${{ vars.EDITORIAL_PUBLISH_ENABLED }}
+          EDITORIAL_PAUSED: ${{ vars.EDITORIAL_PAUSED }}
+          ROUTER_PAUSED: ${{ vars.ROUTER_PAUSED }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_EDITORIAL_SESSION: ${{ secrets.TG_EDITORIAL_SESSION }}
+        run: |
+          set -euo pipefail
+          args=("$MODE" --state ../progress --post-id "$POST_ID")
+          if [[ "$MODE" == schedule && "$CONFIRM" == true ]]; then args+=(--confirm); fi
+          python editorial_publisher.py "${args[@]}"
