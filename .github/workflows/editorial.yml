@@ -3,14 +3,15 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Validate, explicitly schedule, or verify a private editorial item
+        description: Offline preview, read-only connection probe, schedule, or verify
         type: choice
         default: preview
-        options: [preview, schedule, verify]
+        options: [preview, probe, schedule, verify]
       post_id:
-        description: Approved opaque editorial item key (no article content)
+        description: Approved opaque editorial item key; leave blank for probe
         type: string
-        required: true
+        required: false
+        default: ''
       confirm_schedule:
         description: Owner explicitly approves scheduling the selected material
         type: boolean
@@ -26,8 +27,11 @@ jobs:
       github.ref == 'refs/heads/main' &&
       github.event_name == 'workflow_dispatch' &&
       vars.PUBLIC_RUNNER_ENABLED == 'true' &&
-      (inputs.mode == 'preview' ||
-      (vars.EDITORIAL_PUBLISH_ENABLED == 'true' &&
+      ((inputs.mode == 'preview' && inputs.post_id != '') ||
+      (inputs.mode == 'probe' && vars.EDITORIAL_PUBLISH_ENABLED != 'true' &&
+      vars.ROUTER_PAUSED != 'true' && vars.EDITORIAL_PAUSED != 'true' &&
+      inputs.post_id == '' && inputs.confirm_schedule == false) ||
+      (vars.EDITORIAL_PUBLISH_ENABLED == 'true' && inputs.post_id != '' &&
       vars.ROUTER_PAUSED != 'true' && vars.EDITORIAL_PAUSED != 'true' &&
       (inputs.mode == 'verify' || (inputs.mode == 'schedule' && inputs.confirm_schedule == true))))
     runs-on: ubuntu-latest
@@ -48,7 +52,7 @@ jobs:
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
           ref: editorial-state
           path: progress
-          persist-credentials: ${{ inputs.mode != 'preview' }}
+          persist-credentials: ${{ inputs.mode == 'schedule' || inputs.mode == 'verify' }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -63,14 +67,29 @@ jobs:
         env:
           POST_ID: ${{ inputs.post_id }}
         run: python editorial_publisher.py preview --state ../progress --post-id "$POST_ID"
+      - name: Read-only editorial API connection diagnostic
+        if: inputs.mode == 'probe'
+        working-directory: app
+        env:
+          EDITORIAL_PUBLISH_ENABLED: ${{ vars.EDITORIAL_PUBLISH_ENABLED }}
+          EDITORIAL_PAUSED: ${{ vars.EDITORIAL_PAUSED }}
+          ROUTER_PAUSED: ${{ vars.ROUTER_PAUSED }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_EDITORIAL_SESSION: ${{ secrets.TG_EDITORIAL_SESSION }}
+        run: python editorial_publisher.py probe --state ../progress
+      - name: Confirm diagnostic did not change private state
+        if: inputs.mode == 'probe'
+        working-directory: progress
+        run: test -z "$(git status --porcelain)"
       - name: Configure editorial receipt author
-        if: inputs.mode != 'preview'
+        if: inputs.mode == 'schedule' || inputs.mode == 'verify'
         working-directory: progress
         run: |
           git config user.name 'void-vibe-editorial'
           git config user.email 'void-vibe-editorial@users.noreply.github.com'
       - name: Schedule approved post or verify delivery
-        if: inputs.mode != 'preview'
+        if: inputs.mode == 'schedule' || inputs.mode == 'verify'
         working-directory: app
         env:
           POST_ID: ${{ inputs.post_id }}
