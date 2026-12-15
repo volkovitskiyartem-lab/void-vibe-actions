@@ -100,6 +100,32 @@ jobs:
         run: |
           python -m pip install -r requirements.txt
           python -m unittest -q test_daily_track test_daily_editorial_queue test_daily_caption_link
+      - name: Resolve effective mode using Moscow clock
+        run: |
+          python - <<'PY'
+          import os
+          from datetime import timezone
+          """Offline candidate: determine effective daily mode before any Telegram call."""
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          def effective_mode(requested, event, now):
+              if now.tzinfo is None or now.utcoffset() is None:
+                  raise ValueError('timezone required')
+              if requested not in ('collect','preview','publish'):
+                  raise ValueError('unknown mode')
+              if requested != 'publish':
+                  return requested
+              hour=now.astimezone(ZoneInfo('Europe/Moscow')).hour
+              if event=='schedule' and hour<10:
+                  return 'collect'
+              if not 10<=hour<13 or (event=='issue_comment' and hour<11):
+                  return 'skip'
+              return 'publish'
+          mode = effective_mode(os.environ['DAILY_MODE'], os.environ['GITHUB_EVENT_NAME'], datetime.now(timezone.utc))
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('DAILY_MODE=' + mode + '\n')
+          print('Effective daily mode:', mode)
+          PY
       - name: Validate today's article and report private queue coverage
         if: env.DAILY_MODE == 'publish'
         working-directory: app
@@ -144,11 +170,12 @@ jobs:
               print("Publication gate open.", flush=True)
           PY
       - name: Check Telegram recovery switch
+        if: env.DAILY_MODE != 'skip'
         working-directory: app
         run: python telegram_guard.py
       - name: Collect or publish
         id: daily
-        if: steps.timing.outputs.skip != 'true'
+        if: env.DAILY_MODE != 'skip' && steps.timing.outputs.skip != 'true'
         working-directory: app
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
