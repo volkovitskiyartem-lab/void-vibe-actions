@@ -15,7 +15,7 @@ from approved_one_track_pilot import (
 
 # Release the single writer regularly so source ingestion cannot starve.
 # This is a time slice, never a per-window/day track quota.
-PUBLISH_SLICE_SECONDS = 12 * 60
+PUBLISH_SLICE_SECONDS = 60 * 60
 
 
 class FloodPause(PilotBlocked):
