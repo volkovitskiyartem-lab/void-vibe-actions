@@ -113,3 +113,83 @@ class QueueGate(unittest.TestCase):
                     self.assertRegex(step["with"]["ref"], r"^[0-9a-f]{40}$")
             self.assertNotIn("upload-artifact",step.get("uses",""))
         self.assertIn("success()", job["steps"][-1]["if"])
+
+
+class InterruptedPair(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from types import SimpleNamespace as NS
+        self.item = dict(card_id=10, topic_id=7, media_key="m", caption="title",
+                         phase="cover_ready", track_key="t")
+        self.card = NS(id=10, photo=True, raw_text="title", topic=7)
+        self.audio = NS(id=12, media="m", topic=7, raw_text="",
+                        reply_to=NS(reply_to_msg_id=10))
+        self.router = Mock()
+        self.router.message_topic = lambda x: x.topic
+        self.router.make_media_key = lambda x: x.media
+        self.router.is_audio_message = lambda x: hasattr(x, "media")
+        self.marker = {"audio_attempted":False}
+
+    async def inspect(self, *messages):
+        from unittest.mock import AsyncMock
+        client = Mock(get_messages=AsyncMock(return_value=self.card))
+        async def history(*args, **kwargs):
+            for msg in messages:
+                if isinstance(msg, Exception):
+                    raise msg
+                yield msg
+        client.iter_messages = history
+        return await queue.inspect_pair(client, self.router, object(), self.item, self.marker)
+
+    async def test_crash_after_cover_only(self):
+        self.assertEqual(await self.inspect(), ("resume", None))
+        self.marker["audio_attempted"] = True
+        self.assertEqual(await self.inspect(), ("review", None))
+        self.marker.clear()
+        self.assertEqual(await self.inspect(), ("review", None))
+
+    async def test_lost_audio_receipt_and_repeated_readback(self):
+        self.marker.clear()
+        self.assertEqual(await self.inspect(self.audio), ("adopt", 12))
+        self.item.update(target_id=12, phase="verified")
+        self.assertEqual(await self.inspect(self.audio), ("adopt", 12))
+        self.assertEqual(await self.inspect(), ("review", None))
+
+    async def test_floodwait_is_never_absence(self):
+        with self.assertRaises(queue.FloodPause):
+            await self.inspect(queue.FloodPause())
+        self.assertEqual(self.item["phase"], "cover_ready")
+
+    async def test_media_reply_topic_and_ambiguity(self):
+        for attr, value in (("media","other"), ("topic",8), ("reply_to",None)):
+            prev = getattr(self.audio, attr)
+            setattr(self.audio, attr, value)
+            self.assertEqual(await self.inspect(self.audio), ("review", None))
+            setattr(self.audio, attr, prev)
+        self.assertEqual(await self.inspect(self.audio, self.audio), ("review", None))
+
+    def test_review_is_scoped_and_verified_restart_has_no_work(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / "import_receipts.json"
+            held = dict(phase="review", interruption={"key":"held"})
+            items = {"held":held, "pair":self.item}
+            path.write_text(json.dumps({"items":items}))
+            self.assertEqual(queue.records(folder, "pair"), items)
+            with self.assertRaises(queue.PilotBlocked):
+                queue.records(folder)
+            self.item.update(phase="verified", target_id=12)
+            path.write_text(json.dumps({"items":items}))
+            self.assertEqual(queue.records(folder), items)
+            held["interruption"]["key"] = "other"
+            path.write_text(json.dumps({"items":items}))
+            with self.assertRaises(queue.PilotBlocked):
+                queue.records(folder)
+
+    def test_foreign_marker_cannot_be_adopted(self):
+        marker = dict(key="src:2:7:m", topic=7, media="m", track="t")
+        self.item.update(source="src", message_id=2)
+        items = {marker["key"]:self.item}
+        self.assertEqual(queue.interrupted(marker, items, {"src"}, {7}), self.item)
+        for field, value in (("topic", 8), ("media", "changed"), ("track", "other")):
+            with self.assertRaises(queue.PilotBlocked):
+                queue.interrupted(dict(marker, **{field:value}), items, {"src"}, {7})
