@@ -1,7 +1,7 @@
 name: VOID VIBE daily collect and drip publishing
 on:
   schedule:
-    - cron: '2,17,32,47 * * * *'  # Collect new tracks and resume a clean queue every 15 minutes.
+    - cron: '2 */4 * * *'  # Collect new tracks and resume a clean queue every four hours.
   workflow_dispatch:
     inputs:
       mode:
