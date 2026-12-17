@@ -93,7 +93,7 @@ class QueueGate(unittest.TestCase):
     def test_no_push_publication_or_unbounded_archive(self):
         doc = yaml.load((ROOT/".github/workflows/music.yml").read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(set(doc["on"]), {"workflow_dispatch","schedule"})
-        self.assertEqual(doc["on"]["schedule"], [{"cron":"2,17,32,47 * * * *"}])
+        self.assertEqual(doc["on"]["schedule"], [{"cron":"2 */4 * * *"}])
         self.assertEqual(doc["concurrency"], {"group":"void-vibe-music-transfer","cancel-in-progress":"false"})
         self.assertIn("github.event_name == 'workflow_dispatch'",doc["jobs"]["transfer"]["if"])
         job=doc["jobs"]["queue"]
