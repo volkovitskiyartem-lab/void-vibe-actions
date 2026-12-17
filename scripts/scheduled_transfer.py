@@ -61,14 +61,25 @@ def next_mode(mode, stats):
     return ""
 
 
+def owned_message(message, user_id):
+    """Accept only messages positively identified as sent by this account."""
+    return (type(user_id) is int and user_id > 0 and
+            (getattr(message, "out", False) is True or
+             getattr(message, "sender_id", None) == user_id))
+
+
 async def inspect_pair(client, router, target, item, marker):
     """Read a bounded complete suffix. Absence alone never authorizes a retry."""
     review = ("review", None)
     card_id = item.get("card_id")
     if not card_id or not item.get("caption"):
         return review
+    me = await client.get_me()
+    user_id = getattr(me, "id", None)
+    if type(user_id) is not int or user_id <= 0:
+        return review
     card = await client.get_messages(target, ids=card_id)
-    if (not card or card.id != card_id or not getattr(card, "photo", None)
+    if (not card or not owned_message(card, user_id) or card.id != card_id or not getattr(card, "photo", None)
             or card.raw_text != item["caption"] or router.message_topic(card) != item["topic_id"]):
         return review
     found = None
@@ -80,7 +91,7 @@ async def inspect_pair(client, router, target, item, marker):
         if count > 300:
             return review
         if same or reply == card_id:
-            if (found or not same or reply != card_id or msg.raw_text
+            if (found or not same or not owned_message(msg, user_id) or reply != card_id or msg.raw_text
                     or router.message_topic(msg) != item["topic_id"] or msg.id <= card_id):
                 return review
             found = msg.id
