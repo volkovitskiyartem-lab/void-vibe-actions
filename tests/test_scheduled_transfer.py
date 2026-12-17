@@ -121,8 +121,8 @@ class InterruptedPair(unittest.IsolatedAsyncioTestCase):
         from types import SimpleNamespace as NS
         self.item = dict(card_id=10, topic_id=7, media_key="m", caption="title",
                          phase="cover_ready", track_key="t")
-        self.card = NS(id=10, photo=True, raw_text="title", topic=7)
-        self.audio = NS(id=12, media="m", topic=7, raw_text="",
+        self.card = NS(id=10, photo=True, raw_text="title", topic=7, out=True)
+        self.audio = NS(id=12, media="m", topic=7, raw_text="", out=True,
                         reply_to=NS(reply_to_msg_id=10))
         self.router = Mock()
         self.router.message_topic = lambda x: x.topic
@@ -132,7 +132,8 @@ class InterruptedPair(unittest.IsolatedAsyncioTestCase):
 
     async def inspect(self, *messages):
         from unittest.mock import AsyncMock
-        client = Mock(get_messages=AsyncMock(return_value=self.card))
+        client = Mock(get_messages=AsyncMock(return_value=self.card),
+                      get_me=AsyncMock(return_value=__import__("types").SimpleNamespace(id=99)))
         async def history(*args, **kwargs):
             for msg in messages:
                 if isinstance(msg, Exception):
@@ -159,6 +160,20 @@ class InterruptedPair(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(queue.FloodPause):
             await self.inspect(queue.FloodPause())
         self.assertEqual(self.item["phase"], "cover_ready")
+
+    async def test_foreign_or_unknown_ownership_requires_review(self):
+        self.card.out = False
+        self.card.sender_id = 123
+        self.assertEqual(await self.inspect(), ("review", None))
+        self.card.sender_id = 99
+        self.assertEqual(await self.inspect(), ("resume", None))
+        self.audio.out = False
+        self.audio.sender_id = 123
+        self.assertEqual(await self.inspect(self.audio), ("review", None))
+        self.audio.sender_id = 99
+        self.assertEqual(await self.inspect(self.audio), ("adopt", 12))
+        del self.audio.sender_id
+        self.assertEqual(await self.inspect(self.audio), ("review", None))
 
     async def test_media_reply_topic_and_ambiguity(self):
         for attr, value in (("media","other"), ("topic",8), ("reply_to",None)):
