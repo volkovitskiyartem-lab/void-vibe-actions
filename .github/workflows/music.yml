@@ -37,6 +37,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   queue:
+    outputs:
+      resume_at: ${{ steps.live.outputs.resume_at }}
     if: >-
       github.repository == 'volkovitskiyartem-lab/void-vibe-actions' &&
       github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
@@ -122,12 +124,40 @@ jobs:
           echo
           test "$rc" = 0 || exit "$rc"
           echo "next=$(jq -r '.continuation // empty' "$SAFE_SUMMARY")" >> "$GITHUB_OUTPUT"
+          echo "resume_at=$(jq -r 'if .status == "DEFERRED" then .resume_at // empty else empty end' "$SAFE_SUMMARY")" >> "$GITHUB_OUTPUT"
       - name: Continue from saved queue only
         if: success() && (steps.live.outputs.next == 'collect' || steps.live.outputs.next == 'publish')
         env:
           GH_TOKEN: ${{ github.token }}
+          CHAIN_STEP: ${{ inputs.chain_step || '0' }}
           NEXT_MODE: ${{ steps.live.outputs.next }}
-        run: gh workflow run music.yml --repo "$GITHUB_REPOSITORY" --ref main -f mode="$NEXT_MODE"
+        run: gh workflow run music.yml --repo "$GITHUB_REPOSITORY" --ref main -f mode="$NEXT_MODE" -f chain_step="$CHAIN_STEP"
+  resume:
+    needs: queue
+    if: success() && needs.queue.outputs.resume_at != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Resume after Telegram cooldown
+        env:
+          RESUME_AT: ${{ needs.queue.outputs.resume_at }}
+          CHAIN_STEP: ${{ inputs.chain_step || '0' }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RESUME_AT" =~ ^[0-9]{1,12}$ && "$CHAIN_STEP" =~ ^[0-3]$ ]] || exit 1
+          if (( CHAIN_STEP >= 3 )); then
+            echo "Cooldown retry limit reached; next scheduled collection will retry."
+            exit 0
+          fi
+          delay=$(( RESUME_AT - $(date +%s) ))
+          if (( delay > 3600 )); then
+            echo "Long cooldown; waiting for the next scheduled collection."
+            exit 0
+          fi
+          if (( delay > 0 )); then sleep "$delay"; fi
+          gh workflow run music.yml --repo "$GITHUB_REPOSITORY" --ref main -f mode=collect -f chain_step="$((CHAIN_STEP + 1))"
   transfer:
     concurrency:
       group: music-router
