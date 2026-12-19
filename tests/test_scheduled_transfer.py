@@ -209,3 +209,14 @@ class InterruptedPair(unittest.IsolatedAsyncioTestCase):
         for field, value in (("topic", 8), ("media", "changed"), ("track", "other")):
             with self.assertRaises(queue.PilotBlocked):
                 queue.interrupted(dict(marker, **{field:value}), items, {"src"}, {7})
+
+
+class CooldownWorkflow(unittest.TestCase):
+    def test_bounded_resume(self):
+        doc = yaml.load((ROOT/".github/workflows/music.yml").read_text(), Loader=yaml.BaseLoader)
+        jobs = doc["jobs"]
+        self.assertIn("resume_at", jobs["queue"]["outputs"])
+        self.assertEqual(jobs["resume"]["needs"], "queue")
+        script = jobs["resume"]["steps"][0]["run"]
+        for guard in ("CHAIN_STEP >= 3", "delay > 3600", "sleep", "chain_step="):
+            self.assertIn(guard, script)
