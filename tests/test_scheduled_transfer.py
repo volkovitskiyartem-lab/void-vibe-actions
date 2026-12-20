@@ -90,10 +90,53 @@ class QueueGate(unittest.TestCase):
             with self.assertRaises(queue.PilotBlocked):
                 queue.defer_clean_floodwait("collect",state,db,initial,{},0,{"resume_at":0},mirror)
 
+
+    def test_collection_window_tracks_completed_reads_only(self):
+        start = 23 * 60
+        slot = queue.collection_window(start)
+        self.assertEqual(queue.collection_window(start - 1), slot - 1)
+        self.assertEqual(queue.collection_window(start + 4*3600 - 1), slot)
+        self.assertEqual(queue.collection_window(start + 4*3600), slot + 1)
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE drip_meta(key TEXT PRIMARY KEY, value TEXT)")
+        primary = {"GITHUB_EVENT_NAME":"schedule"}
+        backup = {"GITHUB_EVENT_NAME":"workflow_dispatch","COLLECTION_FALLBACK":"true"}
+        for first, late in [(primary, backup), (backup, primary)]:
+            db.execute("DELETE FROM drip_meta")
+            self.assertFalse(queue.already_collected(db,"collect",first,slot))
+            queue.mark_collection(db, {"limit_reached": 1},slot)
+            self.assertFalse(queue.already_collected(db,"collect",late,slot))
+            queue.mark_collection(db, {"limit_reached": 0},slot)
+            self.assertTrue(queue.already_collected(db,"collect",late,slot))
+            self.assertFalse(queue.already_collected(db,"collect",late,slot+1))
+            self.assertFalse(queue.already_collected(db,"publish",late,slot))
+            self.assertFalse(queue.already_collected(db,"collect",{"GITHUB_EVENT_NAME":"workflow_dispatch"},slot))
+
+    def test_guarded_collection_fallback(self):
+        read = lambda name: yaml.load((ROOT/".github/workflows"/name).read_text(), Loader=yaml.BaseLoader)
+        job = read("music.yml")["jobs"]["queue"]
+        live = next(s for s in job["steps"] if s.get("id") == "live")
+        self.assertIn("inputs.fallback",live["env"]["COLLECTION_FALLBACK"])
+        doc = read("publish-watchdog.yml")
+        self.assertEqual(set(doc["on"]), {"schedule","workflow_run"})
+        self.assertEqual(doc["on"]["schedule"], [{"cron":"53 1,5,9,13,17,21 * * *"}])
+        fallback = doc["jobs"]["dispatch-publication"]
+        for guard in ("vars.PUBLIC_RUNNER_ENABLED == 'true'", "vars.ROUTER_PAUSED != 'true'",
+                      "vars.MUSIC_TRANSFER_PAUSED == 'false'", "vars.FORUM_MASS_ENABLED == 'false'",
+                      "github.run_attempt == '1'", "refs/heads/main"):
+            self.assertIn(guard, fallback["if"])
+        timer, daily = fallback["steps"]
+        self.assertEqual(timer["if"],"github.event_name == 'schedule'")
+        self.assertIn("mode=collect -f fallback=true",timer["run"])
+        self.assertEqual(daily["if"],"github.event_name == 'workflow_run'")
+        self.assertIn("mode=publish",daily["run"])
+        self.assertNotIn("TG_SESSION",str(fallback))
+
     def test_no_push_publication_or_unbounded_archive(self):
         doc = yaml.load((ROOT/".github/workflows/music.yml").read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(set(doc["on"]), {"workflow_dispatch","schedule"})
-        self.assertEqual(doc["on"]["schedule"], [{"cron":"2 */4 * * *"}])
+        self.assertEqual(doc["on"]["schedule"], [{"cron":"23 */4 * * *"}])
         self.assertEqual(doc["concurrency"], {"group":"void-vibe-music-transfer","cancel-in-progress":"false"})
         self.assertIn("github.event_name == 'workflow_dispatch'",doc["jobs"]["transfer"]["if"])
         job=doc["jobs"]["queue"]

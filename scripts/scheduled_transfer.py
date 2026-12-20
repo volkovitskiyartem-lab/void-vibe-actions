@@ -49,6 +49,26 @@ def music_roots(policy):
     return roots - protected
 
 
+def collection_window(timestamp):
+    # Fixed UTC slots matching the primary cron. A delayed event checks the
+    # current slot, never an accumulated backlog of expired timer events.
+    return (int(timestamp) - 23 * 60) // (4 * 3600)
+
+
+def already_collected(db, mode, env, window):
+    if mode != "collect" or (env.get("GITHUB_EVENT_NAME") != "schedule"
+                             and env.get("COLLECTION_FALLBACK") != "true"):
+        return False
+    row = db.execute("SELECT value FROM drip_meta WHERE key='completed_collection_window'").fetchone()
+    return bool(row and int(row[0]) >= window)
+
+
+def mark_collection(db, stats, window):
+    if not stats["limit_reached"]:
+        db.execute("INSERT OR REPLACE INTO drip_meta(key,value) VALUES('completed_collection_window',?)",
+                   (str(window),))
+
+
 def next_mode(mode, stats):
     if mode in ("collect", "import") and stats.get("limit_reached") and stats.get("progress"):
         return "collect"
@@ -203,6 +223,13 @@ async def run(mode, state, summary):
             return
         if pending and mode != "publish":
             summary.update(phase="recovery_required", continuation="publish")
+            return
+        # Under music-router, after cooldown and interrupted pair checks.
+        window = collection_window(time.time())
+        if already_collected(db, mode, os.environ, window):
+            remaining = drip_queue.counts(db).get("pending", 0)
+            summary.update(phase="already_collected", pending=remaining,
+                           continuation="publish" if remaining else "")
             return
         entities = {}
         active = {}
@@ -447,6 +474,8 @@ async def run(mode, state, summary):
                         "cursor rollback")
                 stats["progress"] = updated != initial
                 summary.update(queued=stats["queued"], sources=len(updated))
+                # Persist with the same DB snapshot as the three source cursors.
+                mark_collection(db, stats, window)
             sync_db(db)
             mirror.save("data/router.sqlite3")
             summary.update(phase="saved", pending=stats["queue_counts"].get("pending", 0),
