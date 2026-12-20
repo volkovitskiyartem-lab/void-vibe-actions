@@ -7,7 +7,7 @@ on:
         type: choice
         required: true
         default: preflight
-        options: [preflight, cleanup, verify]
+        options: [preflight, cleanup, verify, retained_check, retained_apply]
 permissions:
   contents: read
 jobs:
@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: volkovitskiyartem-lab/void-vibe-router
-          ref: 1a7841d2a71b28c40053c7c8842d1566aa10af44
+          ref: 51596466c51c9dadb72a31ce96105065976eca22
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
           persist-credentials: false
           path: app
@@ -68,7 +68,7 @@ jobs:
           print(f'PRIVATE_EVIDENCE_VERIFIED={len(selected)}')
           PY
       - name: Check exact live topic set and destination copies
-        if: inputs.phase != 'cleanup'
+        if: inputs.phase == 'verify' || inputs.phase == 'preflight'
         working-directory: app
         env:
           TG_SESSION: ${{ secrets.TG_SESSION }}
@@ -176,7 +176,7 @@ jobs:
           print(f'LIVE_TOPICS_VERIFIED={topics} ROOTS={roots} REVIEW={retained} COPIES={copies}')
           PY
       - name: Run approved exact cleanup and persist its private journal
-        if: inputs.phase == 'cleanup'
+        if: inputs.phase == 'cleanup' || inputs.phase == 'retained_check' || inputs.phase == 'retained_apply'
         working-directory: app
         env:
           TG_SESSION: ${{ secrets.TG_SESSION }}
@@ -185,6 +185,11 @@ jobs:
           GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
         run: |
           set -euo pipefail
+          if [[ "$LEGACY_PHASE" == retained_* ]]; then
+            test "$GITHUB_RUN_ATTEMPT" = 1
+            test "$(git -C ../progress hash-object data/forum-retained-audit-checkpoint.json)" = da41479f39261ad23d53c12524ee5aa6fa75eac2
+            test "$(git -C ../progress hash-object data/forum-retained-copy-journal.json)" = 4134e17b5cd06290458d4711a8fc35b3f38b1c68
+          fi
           persist="$RUNNER_TEMP/void-vibe-cleanup-persist.sh"
           cat > "$persist" <<'SH'
           set -euo pipefail
@@ -204,5 +209,7 @@ jobs:
             --checkpoint ../progress/data/forum-legacy-audit-checkpoint.json \
             --journal ../progress/data/forum-legacy-cleanup-journal.json \
             --approved "$APPROVED_DIGEST" --persist "$persist" || status=$?
-          (cd ../progress && bash "$persist")
+          if [[ "$LEGACY_PHASE" != retained_check ]]; then
+            (cd ../progress && bash "$persist")
+          fi
           exit "$status"

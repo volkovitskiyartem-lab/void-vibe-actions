@@ -68,7 +68,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: volkovitskiyartem-lab/void-vibe-router
-          ref: 4372b800c79c4064e56e7d8f940c35839356b2ab
+          ref: 51596466c51c9dadb72a31ce96105065976eca22
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
           path: app
           persist-credentials: false
