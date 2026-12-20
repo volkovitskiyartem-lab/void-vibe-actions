@@ -155,7 +155,7 @@ class ForumLegacyVerify(unittest.TestCase):
 
     def test_cleanup_gate_remains_disjoint_from_live_check(self):
         self.assertEqual(self.live.splitlines()[0], "        if: inputs.phase == 'verify' || inputs.phase == 'preflight'")
-        self.assertEqual(self.cleanup.splitlines()[0], "        if: inputs.phase == 'cleanup' || inputs.phase == 'retained_check' || inputs.phase == 'retained_apply'")
+        self.assertEqual(self.cleanup.splitlines()[0], "        if: inputs.phase == 'cleanup' || inputs.phase == 'retained_check' || inputs.phase == 'retained_apply' || inputs.phase == 'final_check' || inputs.phase == 'final_apply'")
         self.assertNotIn('--persist', self.live)
         self.assertIn('--persist "$persist"', self.cleanup)
 
@@ -170,4 +170,10 @@ class ForumLegacyVerify(unittest.TestCase):
         self.assertEqual(doc['on']['workflow_dispatch']['inputs']['phase']['default'], 'preflight')
         self.assertIn('GITHUB_RUN_ATTEMPT', self.cleanup)
         self.assertIn('hash-object data/forum-retained-copy-journal.json', self.cleanup)
-        self.assertIn('if [[ "$LEGACY_PHASE" != retained_check ]]', self.cleanup)
+        self.assertIn('if [[ "$LEGACY_PHASE" != retained_check && "$LEGACY_PHASE" != final_check ]]', self.cleanup)
+
+        self.assertIn('if [[ "$LEGACY_PHASE" == retained_* || "$LEGACY_PHASE" == final_* ]]', self.cleanup)
+        self.assertEqual(doc['on']['workflow_dispatch']['inputs']['phase']['options'],
+                         ['preflight', 'cleanup', 'verify', 'retained_check', 'retained_apply', 'final_check', 'final_apply'])
+        self.assertEqual(job['concurrency']['cancel-in-progress'], 'false')
+        self.assertEqual(doc['permissions'], {'contents': 'read'})
