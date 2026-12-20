@@ -1,7 +1,7 @@
 name: VOID VIBE daily collect and drip publishing
 on:
   schedule:
-    - cron: '2 */4 * * *'  # Collect new tracks and resume a clean queue every four hours.
+    - cron: '23 */4 * * *'  # Collect new tracks and resume a clean queue every four hours.
   workflow_dispatch:
     inputs:
       mode:
@@ -19,6 +19,10 @@ on:
           - preflight
           - reconcile
           - finalize
+      fallback:
+        description: Skip a completed four-hour collection window
+        type: boolean
+        default: false
       chain_step:
         description: Internal continuation counter; leave 0 for a new chain
         required: false
@@ -109,6 +113,7 @@ jobs:
           ROUTER_STATE_DIR: ${{ github.workspace }}/progress/data
           SAFE_SUMMARY: ${{ github.workspace }}/transfer-summary.json
           RUN_MODE: ${{ inputs.mode || 'collect' }}
+          COLLECTION_FALLBACK: ${{ inputs.fallback && 'true' || 'false' }}
           GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
           TG_API_ID: ${{ inputs.mode != 'verify' && secrets.TG_API_ID || '' }}
           TG_API_HASH: ${{ inputs.mode != 'verify' && secrets.TG_API_HASH || '' }}
