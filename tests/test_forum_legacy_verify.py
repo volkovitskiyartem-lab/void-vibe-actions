@@ -154,7 +154,20 @@ class ForumLegacyVerify(unittest.TestCase):
                                  (1, '', f'LIVE_VERIFICATION_BLOCKED={code}\n'))
 
     def test_cleanup_gate_remains_disjoint_from_live_check(self):
-        self.assertEqual(self.live.splitlines()[0], "        if: inputs.phase != 'cleanup'")
-        self.assertEqual(self.cleanup.splitlines()[0], "        if: inputs.phase == 'cleanup'")
+        self.assertEqual(self.live.splitlines()[0], "        if: inputs.phase == 'verify' || inputs.phase == 'preflight'")
+        self.assertEqual(self.cleanup.splitlines()[0], "        if: inputs.phase == 'cleanup' || inputs.phase == 'retained_check' || inputs.phase == 'retained_apply'")
         self.assertNotIn('--persist', self.live)
         self.assertIn('--persist "$persist"', self.cleanup)
+
+
+    def test_retained_checks_are_serialized_and_pinned(self):
+        import yaml
+        doc = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(set(doc['on']), {'workflow_dispatch'})
+        job = doc['jobs']['legacy']
+        self.assertEqual(job['concurrency']['group'], 'music-router')
+        self.assertIn("MUSIC_TRANSFER_PAUSED == 'true'", job['if'])
+        self.assertEqual(doc['on']['workflow_dispatch']['inputs']['phase']['default'], 'preflight')
+        self.assertIn('GITHUB_RUN_ATTEMPT', self.cleanup)
+        self.assertIn('hash-object data/forum-retained-copy-journal.json', self.cleanup)
+        self.assertIn('if [[ "$LEGACY_PHASE" != retained_check ]]', self.cleanup)
