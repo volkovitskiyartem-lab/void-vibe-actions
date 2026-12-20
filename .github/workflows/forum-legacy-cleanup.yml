@@ -7,14 +7,14 @@ on:
         type: choice
         required: true
         default: preflight
-        options: [preflight, cleanup, verify, retained_check, retained_apply]
+        options: [preflight, cleanup, verify, retained_check, retained_apply, final_check, final_apply]
 permissions:
   contents: read
 jobs:
   legacy:
     if: github.repository == 'volkovitskiyartem-lab/void-vibe-actions' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && vars.PUBLIC_RUNNER_ENABLED == 'true' && vars.ROUTER_PAUSED != 'true' && vars.MUSIC_TRANSFER_PAUSED == 'true' && vars.FORUM_MASS_ENABLED == 'false'
     runs-on: ubuntu-latest
-    timeout-minutes: 26
+    timeout-minutes: 50
     concurrency:
       group: music-router
       cancel-in-progress: false
@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: volkovitskiyartem-lab/void-vibe-router
-          ref: 9211c59744a78cb0935caf7565e3163732a28c69
+          ref: f15b00ebc95cf488abe2f593145cab215dc27de6
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
           persist-credentials: false
           path: app
@@ -176,7 +176,7 @@ jobs:
           print(f'LIVE_TOPICS_VERIFIED={topics} ROOTS={roots} REVIEW={retained} COPIES={copies}')
           PY
       - name: Run approved exact cleanup and persist its private journal
-        if: inputs.phase == 'cleanup' || inputs.phase == 'retained_check' || inputs.phase == 'retained_apply'
+        if: inputs.phase == 'cleanup' || inputs.phase == 'retained_check' || inputs.phase == 'retained_apply' || inputs.phase == 'final_check' || inputs.phase == 'final_apply'
         working-directory: app
         env:
           TG_SESSION: ${{ secrets.TG_SESSION }}
@@ -185,7 +185,7 @@ jobs:
           GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
         run: |
           set -euo pipefail
-          if [[ "$LEGACY_PHASE" == retained_* ]]; then
+          if [[ "$LEGACY_PHASE" == retained_* || "$LEGACY_PHASE" == final_* ]]; then
             test "$GITHUB_RUN_ATTEMPT" = 1
             test "$(git -C ../progress hash-object data/forum-retained-audit-checkpoint.json)" = da41479f39261ad23d53c12524ee5aa6fa75eac2
             test "$(git -C ../progress hash-object data/forum-retained-copy-journal.json)" = 4134e17b5cd06290458d4711a8fc35b3f38b1c68
@@ -209,7 +209,7 @@ jobs:
             --checkpoint ../progress/data/forum-legacy-audit-checkpoint.json \
             --journal ../progress/data/forum-legacy-cleanup-journal.json \
             --approved "$APPROVED_DIGEST" --persist "$persist" || status=$?
-          if [[ "$LEGACY_PHASE" != retained_check ]]; then
+          if [[ "$LEGACY_PHASE" != retained_check && "$LEGACY_PHASE" != final_check ]]; then
             (cd ../progress && bash "$persist")
           fi
           exit "$status"
