@@ -1,0 +1,167 @@
+name: VOID VIBE music window timers
+
+# Each plan is finite. The overlapping plans tolerate a lost schedule event.
+# No private checkout, runner secrets, self-dispatch or deployment records.
+on:
+  schedule:
+    - cron: '41 2,14 * * *'
+  workflow_dispatch:
+    inputs:
+      arm:
+        description: Arm six production slots (default tests a one-minute timer only)
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'volkovitskiyartem-lab/void-vibe-actions' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
+      vars.PUBLIC_RUNNER_ENABLED == 'true' && vars.ROUTER_PAUSED != 'true' &&
+      vars.MUSIC_TRANSFER_PAUSED == 'false' && vars.FORUM_MASS_ENABLED == 'false' &&
+      (vars.MUSIC_CLOCK_ENABLED == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.arm))
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      due: ${{ steps.plan.outputs.due }}
+      timers: ${{ steps.plan.outputs.timers }}
+      waits: ${{ steps.plan.outputs.waits }}
+    steps:
+      - id: plan
+        shell: bash
+        env:
+          ARM: ${{ github.event_name == 'schedule' || inputs.arm }}
+        run: |
+          set -euo pipefail
+          now=$(date +%s)
+          if [[ "$ARM" == true ]]; then
+            # Match scheduled_transfer.collection_window, including UTC rollover.
+            due=$(( ((now - 1380) / 14400 + 1) * 14400 + 1380 ))
+            timers='[1,240,480,720,960,1200]'
+          else
+            due=$((now + 60))
+            timers='[1]'
+          fi
+          waits=,
+          for minutes in 128 64 32 16 8; do
+            if (( ((due - now) / 60) & minutes )); then waits+="$minutes,"; fi
+          done
+          echo "due=$due" >> "$GITHUB_OUTPUT"
+          echo "timers=$timers" >> "$GITHUB_OUTPUT"
+          echo "waits=$waits" >> "$GITHUB_OUTPUT"
+          date -u -d "@$due" '+First target %FT%TZ'
+
+  # Align the batch to the next UTC slot. Skipped bits are intentional.
+  wait128:
+    needs: [plan]
+    if: >-
+      !cancelled() && !failure() && needs.plan.result == 'success' &&
+      contains(needs.plan.outputs.waits, ',128,')
+    environment:
+      name: music-delay-128
+      deployment: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: date -u
+
+  wait64:
+    needs: [plan, wait128]
+    if: >-
+      !cancelled() && !failure() && needs.plan.result == 'success' &&
+      contains(needs.plan.outputs.waits, ',64,')
+    environment:
+      name: music-delay-64
+      deployment: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: date -u
+
+  wait32:
+    needs: [plan, wait128, wait64]
+    if: >-
+      !cancelled() && !failure() && needs.plan.result == 'success' &&
+      contains(needs.plan.outputs.waits, ',32,')
+    environment:
+      name: music-delay-32
+      deployment: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: date -u
+
+  wait16:
+    needs: [plan, wait128, wait64, wait32]
+    if: >-
+      !cancelled() && !failure() && needs.plan.result == 'success' &&
+      contains(needs.plan.outputs.waits, ',16,')
+    environment:
+      name: music-delay-16
+      deployment: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: date -u
+
+  wait8:
+    needs: [plan, wait128, wait64, wait32, wait16]
+    if: >-
+      !cancelled() && !failure() && needs.plan.result == 'success' &&
+      contains(needs.plan.outputs.waits, ',8,')
+    environment:
+      name: music-delay-8
+      deployment: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: date -u
+
+  tick:
+    needs: [plan, wait128, wait64, wait32, wait16, wait8]
+    if: >-
+      !cancelled() && !failure() && needs.plan.result == 'success' &&
+      (vars.MUSIC_CLOCK_ENABLED == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.arm))
+    permissions:
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        minutes: ${{ fromJSON(needs.plan.outputs.timers) }}
+    environment:
+      name: music-delay-${{ matrix.minutes }}
+      deployment: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Check absolute deadline and wait only the remaining minutes
+        shell: bash
+        env:
+          FIRST: ${{ needs.plan.outputs.due }}
+          MINUTES: ${{ matrix.minutes }}
+        run: |
+          set -euo pipefail
+          case "$MINUTES" in
+            1) offset=0 ;;
+            240|480|720|960|1200) offset=$((MINUTES * 60)) ;;
+            *) exit 1 ;;
+          esac
+          due=$((FIRST + offset))
+          remaining=$((due - $(date +%s)))
+          # A missing or misconfigured timer must never start an early scan.
+          (( remaining < 480 )) || exit 1
+          if (( remaining > 0 )); then sleep "$remaining"; fi
+          now=$(date +%s)
+          (( now >= due && now < due + 14400 )) || exit 1
+          date -u -d "@$due" '+Due %FT%TZ'
+      - name: Request the guarded collection for this window
+        if: >-
+          (github.event_name == 'schedule' || inputs.arm) &&
+          vars.MUSIC_CLOCK_ENABLED == 'true' && vars.PUBLIC_RUNNER_ENABLED == 'true' &&
+          vars.ROUTER_PAUSED != 'true' && vars.MUSIC_TRANSFER_PAUSED == 'false' &&
+          vars.FORUM_MASS_ENABLED == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run music.yml --repo "$GITHUB_REPOSITORY" --ref main -f mode=collect -f fallback=true
